@@ -50,7 +50,10 @@ func LoginService(ctx context.Context, req *dto.LoginRequest) (string, string, *
 		return "", "", nil, http.StatusUnauthorized, errors.New("account not active or blocked")
 	}
 
-	// 3. Verify password
+	// 3. Verify password (OAuth-only accounts have an empty password)
+	if clientRecord.Password == "" {
+		return "", "", nil, http.StatusUnauthorized, errors.New("this account uses Google Sign-In. Please continue with Google")
+	}
 	secret := ""
 	if config.AppConfig != nil {
 		secret = config.AppConfig.Server.PasswordSecret
@@ -100,8 +103,35 @@ func GoogleLoginService(ctx context.Context, req *dto.GoogleLoginRequest) (strin
 		return "", "", nil, http.StatusUnauthorized, errors.New("google account email is not verified")
 	}
 
-	clientRecord, err := repo.GetClientByEmail(ctx, email)
-	if err == nil && clientRecord != nil {
+	sub := strings.TrimSpace(payload.Subject)
+	var clientRecord *models.Client
+	if sub != "" {
+		bySub, subErr := repo.GetClientByGoogleSub(ctx, sub)
+		if subErr == nil && bySub != nil {
+			clientRecord = bySub
+		} else if !errors.Is(subErr, gorm.ErrRecordNotFound) {
+			return "", "", nil, http.StatusInternalServerError, fmt.Errorf("database query error: %w", subErr)
+		}
+	}
+
+	if clientRecord == nil {
+		byEmail, emailErr := repo.GetClientByEmail(ctx, email)
+		if emailErr == nil && byEmail != nil {
+			clientRecord = byEmail
+			if sub != "" && (clientRecord.GoogleSub == nil || *clientRecord.GoogleSub != sub) {
+				if linkErr := repo.LinkClientGoogleSub(ctx, clientRecord.ID, sub); linkErr != nil {
+					log.Printf("[GOOGLE_LOGIN] Warning: failed to link google_sub for client %d: %v", clientRecord.ID, linkErr)
+				} else {
+					clientRecord.GoogleSub = &sub
+					clientRecord.AuthProvider = "google"
+				}
+			}
+		} else if !errors.Is(emailErr, gorm.ErrRecordNotFound) {
+			return "", "", nil, http.StatusInternalServerError, fmt.Errorf("database query error: %w", emailErr)
+		}
+	}
+
+	if clientRecord != nil {
 		if clientRecord.Status != "active" && clientRecord.Status != "pending" {
 			return "", "", nil, http.StatusUnauthorized, errors.New("account not active or blocked")
 		}
@@ -111,9 +141,6 @@ func GoogleLoginService(ctx context.Context, req *dto.GoogleLoginRequest) (strin
 		}
 		log.Printf("[GOOGLE_LOGIN] Existing client logged in: ID=%d, Email=%s", clientRecord.ID, clientRecord.Email)
 		return accessStr, refreshStr, clientRecord, http.StatusOK, nil
-	}
-	if !errors.Is(err, gorm.ErrRecordNotFound) {
-		return "", "", nil, http.StatusInternalServerError, fmt.Errorf("database query error: %w", err)
 	}
 
 	// Create a new Client for first-time Google Sign-In users.
@@ -139,11 +166,17 @@ func GoogleLoginService(ctx context.Context, req *dto.GoogleLoginRequest) (strin
 		return "", "", nil, http.StatusInternalServerError, errors.New("failed to initialize account credentials")
 	}
 
+	var googleSubPtr *string
+	if sub != "" {
+		googleSubPtr = &sub
+	}
 	newClient := models.Client{
-		Username: username,
-		Email:    email,
-		Password: string(hashedPwd),
-		Status:   "active",
+		Username:     username,
+		Email:        email,
+		Password:     string(hashedPwd),
+		AuthProvider: "google",
+		GoogleSub:    googleSubPtr,
+		Status:       "active",
 	}
 	if err := repo.CreateClient(ctx, &newClient); err != nil {
 		return "", "", nil, http.StatusInternalServerError, fmt.Errorf("failed to create client account: %w", err)

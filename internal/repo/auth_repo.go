@@ -17,6 +17,27 @@ func GetClientByEmail(ctx context.Context, email string) (*models.Client, error)
 	return &client, nil
 }
 
+func GetClientByGoogleSub(ctx context.Context, googleSub string) (*models.Client, error) {
+	var client models.Client
+	err := GetDB().WithContext(ctx).
+		Where("google_sub = ? AND status != ?", googleSub, "deleted").
+		First(&client).Error
+	if err != nil {
+		return nil, err
+	}
+	return &client, nil
+}
+
+func LinkClientGoogleSub(ctx context.Context, id int, googleSub string) error {
+	return GetDB().WithContext(ctx).
+		Model(&models.Client{}).
+		Where("id = ?", id).
+		Updates(map[string]interface{}{
+			"google_sub":    googleSub,
+			"auth_provider": "google",
+		}).Error
+}
+
 func GetClientByID(ctx context.Context, id int) (*models.Client, error) {
 	var client models.Client
 	err := GetDB().WithContext(ctx).

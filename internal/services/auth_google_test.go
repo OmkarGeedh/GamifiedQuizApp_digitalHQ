@@ -43,6 +43,7 @@ func TestGoogleLoginService_CreatesNewClientAndLogsInExisting(t *testing.T) {
 			return nil, errors.New("bad token")
 		}
 		return &idtoken.Payload{
+			Subject: "google-sub-12345",
 			Claims: map[string]any{
 				"email":          "Student@Example.com",
 				"email_verified": true,
@@ -67,6 +68,9 @@ func TestGoogleLoginService_CreatesNewClientAndLogsInExisting(t *testing.T) {
 	}
 	if client1.Email != "student@example.com" || client1.Username != "Ada Lovelace" {
 		t.Fatalf("unexpected client: %+v", client1)
+	}
+	if client1.AuthProvider != "google" || client1.GoogleSub == nil || *client1.GoogleSub != "google-sub-12345" {
+		t.Fatalf("expected google auth_provider and google_sub, got provider=%q sub=%v", client1.AuthProvider, client1.GoogleSub)
 	}
 
 	// 2. Second sign-in reuses existing client
