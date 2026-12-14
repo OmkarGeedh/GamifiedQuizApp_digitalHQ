@@ -2,12 +2,15 @@ package services
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/config"
@@ -17,8 +20,12 @@ import (
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/utils"
 	"github.com/golang-jwt/jwt/v5"
 	"golang.org/x/crypto/bcrypt"
+	"golang.org/x/sync/errgroup"
+	"google.golang.org/api/idtoken"
 	"gorm.io/gorm"
 )
+
+var googleIDTokenValidator = idtoken.Validate
 
 // -----------------------------------------------------------------------------
 // LOGIN SERVICES
@@ -63,6 +70,122 @@ func LoginService(ctx context.Context, req *dto.LoginRequest) (string, string, *
 	log.Printf("[LOGIN] Client logged in successfully: ID=%d, Email=%s", clientRecord.ID, clientRecord.Email)
 
 	return accessStr, refreshStr, clientRecord, http.StatusOK, nil
+}
+
+// GoogleLoginService verifies a Google Sign-In ID token against the configured
+// Web OAuth client ID, signs in or creates the corresponding Client + Profile,
+// and returns SkillVerse access & refresh JWTs.
+func GoogleLoginService(ctx context.Context, req *dto.GoogleLoginRequest) (string, string, *models.Client, int, error) {
+	if req == nil || strings.TrimSpace(req.IDToken) == "" {
+		return "", "", nil, http.StatusBadRequest, errors.New("idToken is required")
+	}
+
+	var webClientID string
+	if config.AppConfig != nil {
+		webClientID = strings.TrimSpace(config.AppConfig.Server.GoogleWebClientID)
+	}
+	if webClientID == "" {
+		return "", "", nil, http.StatusServiceUnavailable, errors.New("google sign-in is not configured on the server")
+	}
+
+	payload, err := googleIDTokenValidator(ctx, req.IDToken, webClientID)
+	if err != nil || payload == nil {
+		return "", "", nil, http.StatusUnauthorized, errors.New("invalid or expired google id token")
+	}
+
+	emailVerified, _ := payload.Claims["email_verified"].(bool)
+	emailRaw, _ := payload.Claims["email"].(string)
+	email := strings.ToLower(strings.TrimSpace(emailRaw))
+	if !emailVerified || email == "" {
+		return "", "", nil, http.StatusUnauthorized, errors.New("google account email is not verified")
+	}
+
+	clientRecord, err := repo.GetClientByEmail(ctx, email)
+	if err == nil && clientRecord != nil {
+		if clientRecord.Status != "active" && clientRecord.Status != "pending" {
+			return "", "", nil, http.StatusUnauthorized, errors.New("account not active or blocked")
+		}
+		accessStr, refreshStr, tokenErr := GenerateTokensForClient(ctx, clientRecord)
+		if tokenErr != nil {
+			return "", "", nil, http.StatusInternalServerError, tokenErr
+		}
+		log.Printf("[GOOGLE_LOGIN] Existing client logged in: ID=%d, Email=%s", clientRecord.ID, clientRecord.Email)
+		return accessStr, refreshStr, clientRecord, http.StatusOK, nil
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return "", "", nil, http.StatusInternalServerError, fmt.Errorf("database query error: %w", err)
+	}
+
+	// Create a new Client for first-time Google Sign-In users.
+	nameRaw, _ := payload.Claims["name"].(string)
+	baseUsername := strings.TrimSpace(nameRaw)
+	if baseUsername == "" {
+		baseUsername = strings.Split(email, "@")[0]
+	}
+	if len(baseUsername) > 80 {
+		baseUsername = strings.TrimSpace(baseUsername[:80])
+	}
+	username, uErr := resolveUniqueGoogleUsername(ctx, baseUsername)
+	if uErr != nil {
+		return "", "", nil, http.StatusInternalServerError, fmt.Errorf("failed to reserve username: %w", uErr)
+	}
+
+	randomBytes := make([]byte, 32)
+	if _, rErr := rand.Read(randomBytes); rErr != nil {
+		return "", "", nil, http.StatusInternalServerError, errors.New("failed to initialize account credentials")
+	}
+	hashedPwd, hErr := bcrypt.GenerateFromPassword([]byte(hex.EncodeToString(randomBytes)), bcrypt.DefaultCost)
+	if hErr != nil {
+		return "", "", nil, http.StatusInternalServerError, errors.New("failed to initialize account credentials")
+	}
+
+	newClient := models.Client{
+		Username: username,
+		Email:    email,
+		Password: string(hashedPwd),
+		Status:   "active",
+	}
+	if err := repo.CreateClient(ctx, &newClient); err != nil {
+		return "", "", nil, http.StatusInternalServerError, fmt.Errorf("failed to create client account: %w", err)
+	}
+
+	var (
+		accessStr  string
+		refreshStr string
+	)
+	gPost, gPostCtx := errgroup.WithContext(ctx)
+	gPost.Go(func() error {
+		_, pErr := GetOrCreateProfile(gPostCtx, newClient.ID)
+		return pErr
+	})
+	gPost.Go(func() error {
+		var tErr error
+		accessStr, refreshStr, tErr = GenerateTokensForClient(gPostCtx, &newClient)
+		return tErr
+	})
+	if err := gPost.Wait(); err != nil {
+		return "", "", nil, http.StatusInternalServerError, fmt.Errorf("failed to complete google sign-in setup: %w", err)
+	}
+
+	log.Printf("[GOOGLE_LOGIN] New client created: ID=%d, Username=%s, Email=%s", newClient.ID, newClient.Username, newClient.Email)
+	return accessStr, refreshStr, &newClient, http.StatusCreated, nil
+}
+
+func resolveUniqueGoogleUsername(ctx context.Context, base string) (string, error) {
+	candidate := base
+	for i := 0; i < 6; i++ {
+		exists, err := repo.CheckUsernameExists(ctx, candidate)
+		if err != nil {
+			return "", err
+		}
+		if !exists {
+			return candidate, nil
+		}
+		suffixBytes := make([]byte, 2)
+		_, _ = rand.Read(suffixBytes)
+		candidate = fmt.Sprintf("%s_%s", base, hex.EncodeToString(suffixBytes))
+	}
+	return fmt.Sprintf("%s_%d", base, time.Now().UnixNano()%100000), nil
 }
 
 // -----------------------------------------------------------------------------

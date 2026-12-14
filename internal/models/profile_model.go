@@ -9,7 +9,7 @@ import (
 type Profile struct {
 	ClientID       int       `gorm:"column:id;primaryKey" json:"client_id"`
 	UUID           string    `gorm:"column:uuid;->" json:"uuid"`
-	FullName       string    `gorm:"column:full_name;size:100;not null" json:"full_name"`
+	FullName       string    `gorm:"column:full_name;size:100;not null;default:''" json:"full_name"`
 	AvatarID       string    `gorm:"column:avatar_id;size:50;not null;default:'user'" json:"avatar_id"`
 	AvatarURL      string    `gorm:"column:avatar_url;size:255" json:"avatar_url,omitempty"`
 	Class          string    `gorm:"column:class;size:50" json:"class,omitempty"`

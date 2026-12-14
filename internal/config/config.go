@@ -24,6 +24,7 @@ type ServerConfig struct {
 	JWTRefreshTokenExpiry time.Duration
 	CookieDomain          string
 	AllowedOrigins        string
+	GoogleWebClientID     string
 	SeedOnBoot            bool
 	SeedDemoUser          bool
 }
@@ -333,6 +334,7 @@ func LoadEnv() error {
 			JWTRefreshTokenExpiry: time.Duration(refreshExpiryDays) * 24 * time.Hour,
 			CookieDomain:          getEnv("COOKIE_DOMAIN", ""),
 			AllowedOrigins:        getEnv("CORS_ALLOWED_ORIGINS", ""),
+			GoogleWebClientID:     strings.TrimSpace(os.Getenv("GOOGLE_WEB_CLIENT_ID")),
 			SeedOnBoot:            seedOnBoot,
 			SeedDemoUser:          seedDemoUser,
 		},

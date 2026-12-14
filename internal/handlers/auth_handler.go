@@ -61,6 +61,53 @@ func LoginHandler(c *gin.Context) {
 	})
 }
 
+func GoogleLoginHandler(c *gin.Context) {
+	var req dto.GoogleLoginRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.Error(c, http.StatusBadRequest, fmt.Sprintf("Invalid input: %s", err.Error()))
+		return
+	}
+	if err := req.Validate(); err != nil {
+		response.Error(c, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	accessStr, refreshStr, clientRecord, status, err := services.GoogleLoginService(c.Request.Context(), &req)
+	if err != nil {
+		response.Error(c, status, err.Error())
+		return
+	}
+
+	utils.SetClientAuthCookies(c, accessStr, refreshStr)
+
+	accessExpirySeconds := 30 * 24 * 60 * 60
+	if config.AppConfig != nil && config.AppConfig.Server.JWTAccessTokenExpiry > 0 {
+		accessExpirySeconds = int(config.AppConfig.Server.JWTAccessTokenExpiry.Seconds())
+	}
+
+	var clientResp *dto.ClientSessionResponse
+	if clientRecord != nil {
+		clientResp = &dto.ClientSessionResponse{
+			ID:        clientRecord.ID,
+			Username:  clientRecord.Username,
+			Email:     clientRecord.Email,
+			Phone:     clientRecord.Phone,
+			Status:    clientRecord.Status,
+			CreatedAt: clientRecord.CreatedAt,
+			UpdatedAt: clientRecord.UpdatedAt,
+		}
+	}
+
+	response.Success(c, status, "Google sign-in successful", dto.LoginSuccessResponse{
+		AccessToken:  accessStr,
+		RefreshToken: refreshStr,
+		TokenType:    "Bearer",
+		ExpiresIn:    accessExpirySeconds,
+		Client:       clientResp,
+		Message:      "Authentication successful.",
+	})
+}
+
 func LogoutClientHandler(c *gin.Context) {
 	clientID, ok := middleware.GetAuthenticatedClientID(c)
 	if !ok {

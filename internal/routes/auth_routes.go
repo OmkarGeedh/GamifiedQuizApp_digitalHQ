@@ -16,6 +16,7 @@ func RegisterAuthRoutes(router *gin.Engine) {
 		authGrp := base.Group("/auth", middleware.RateLimit())
 		{
 			authGrp.POST("/login", handlers.LoginHandler)
+			authGrp.POST("/google", handlers.GoogleLoginHandler)
 			authGrp.POST("/refresh", handlers.ClientRefreshTokenHandler)
 			authGrp.POST("/logout", middleware.ClientAuthMiddleware, handlers.LogoutClientHandler)
 

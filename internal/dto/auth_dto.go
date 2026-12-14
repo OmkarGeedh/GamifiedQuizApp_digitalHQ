@@ -26,6 +26,18 @@ func (r *LoginRequest) Validate() error {
 	return nil
 }
 
+type GoogleLoginRequest struct {
+	IDToken string `json:"idToken" binding:"required"`
+}
+
+func (r *GoogleLoginRequest) Validate() error {
+	r.IDToken = strings.TrimSpace(r.IDToken)
+	if r.IDToken == "" {
+		return errors.New("idToken is required")
+	}
+	return nil
+}
+
 type LoginSuccessResponse struct {
 	AccessToken  string                 `json:"accessToken"`
 	RefreshToken string                 `json:"refreshToken"`
