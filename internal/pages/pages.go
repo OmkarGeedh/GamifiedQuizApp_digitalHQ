@@ -18,7 +18,7 @@ var files embed.FS
 var templates = template.Must(template.ParseFS(files, "templates/*.html"))
 
 // Updated is the date the policy text last changed.
-const Updated = "23 November 2026"
+const Updated = "14 December 2026"
 
 type pageData struct {
 	SupportEmail string
@@ -33,10 +33,14 @@ func serve(name string) gin.HandlerFunc {
 		h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 		h.Set("Referrer-Policy", "no-referrer")
 		h.Set("Cache-Control", "public, max-age=3600")
+		email := strings.TrimSpace(os.Getenv("SUPPORT_EMAIL"))
+		if email == "" {
+			email = "skillnova.dev@gmail.com"
+		}
 		c.Status(http.StatusOK)
 		// html/template escapes the email; it comes from server config only.
 		_ = templates.ExecuteTemplate(c.Writer, name, pageData{
-			SupportEmail: strings.TrimSpace(os.Getenv("SUPPORT_EMAIL")),
+			SupportEmail: email,
 			Updated:      Updated,
 		})
 	}

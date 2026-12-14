@@ -32,3 +32,27 @@ func TestPagesAreServedSafely(t *testing.T) {
 		}
 	}
 }
+
+func TestSkillNovaPublicLinks(t *testing.T) {
+	r := gin.New()
+	Register(r)
+	for _, email := range []string{"", "support@example.org"} {
+		t.Setenv("SUPPORT_EMAIL", email)
+		if email == "" {
+			email = "skillnova.dev@gmail.com"
+		}
+		for _, route := range []string{"privacy", "account-deletion"} {
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, httptest.NewRequest("GET", "/"+route, nil))
+			body := w.Body.String()
+			for _, want := range []string{"SkillNova", "mailto:" + email, `href="privacy"`, `href="account-deletion"`, "</html>"} {
+				if !strings.Contains(body, want) {
+					t.Errorf("%s missing %s", route, want)
+				}
+			}
+			if route == "account-deletion" && !strings.Contains(body, "mailto:"+email+"?subject=Delete%20my%20SkillNova%20account&amp;body=") {
+				t.Error("Missing deletion draft")
+			}
+		}
+	}
+}
