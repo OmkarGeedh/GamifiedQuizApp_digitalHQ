@@ -128,7 +128,7 @@ func TestRouteRegistrationBothPrefixes(t *testing.T) {
 	}
 
 	// Test auth endpoints match under both /auth and /api/v1/auth (not 404)
-	for _, path := range []string{"/auth/login", "/api/v1/auth/login", "/auth/login/"} {
+	for _, path := range []string{"/auth/login", "/api/v1/auth/login", "/auth/login/", "/auth/signup", "/api/v1/auth/signup", "/auth/google", "/api/v1/auth/google"} {
 		req, _ := http.NewRequest(http.MethodPost, path, strings.NewReader(`{}`))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Origin", "http://localhost:3000")

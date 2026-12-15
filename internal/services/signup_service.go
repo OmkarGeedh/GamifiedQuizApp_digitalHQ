@@ -19,6 +19,7 @@ import (
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/utils"
 	"golang.org/x/crypto/bcrypt"
 	"golang.org/x/sync/errgroup"
+	"gorm.io/gorm"
 )
 
 // -----------------------------------------------------------------------------
@@ -444,5 +445,88 @@ func SignupVerifyService(ctx context.Context, req *dto.SignupVerifyRequest) (str
 
 	log.Printf("[SIGNUP] Account created and verified successfully: ID=%d, Username=%s, Email=%s", newClient.ID, newClient.Username, newClient.Email)
 
+	return accessStr, refreshStr, &newClient, http.StatusCreated, nil
+}
+
+// SignupDirectService creates a local email/password account immediately and
+// issues access & refresh tokens without an intermediate email OTP step.
+func SignupDirectService(ctx context.Context, req *dto.SignupSendCodeRequest) (string, string, *models.Client, int, error) {
+	if req == nil {
+		return "", "", nil, http.StatusBadRequest, errors.New("request body is required")
+	}
+	if err := req.Validate(); err != nil {
+		return "", "", nil, http.StatusBadRequest, err
+	}
+
+	secret := ""
+	if config.AppConfig != nil {
+		secret = config.AppConfig.Server.PasswordSecret
+	}
+	combined := req.Password + secret
+
+	var (
+		emailExists bool
+		userExists  bool
+		hashed      []byte
+	)
+	g, gCtx := errgroup.WithContext(ctx)
+	g.Go(func() error {
+		var err error
+		emailExists, err = repo.CheckEmailExists(gCtx, req.Email)
+		return err
+	})
+	g.Go(func() error {
+		var err error
+		userExists, err = repo.CheckUsernameExists(gCtx, req.DisplayName)
+		return err
+	})
+	g.Go(func() error {
+		var err error
+		hashed, err = bcrypt.GenerateFromPassword([]byte(combined), 12)
+		return err
+	})
+	if err := g.Wait(); err != nil {
+		return "", "", nil, http.StatusInternalServerError, fmt.Errorf("failed during signup initialization: %w", err)
+	}
+	if emailExists {
+		return "", "", nil, http.StatusConflict, errors.New("an account with this email already exists")
+	}
+	if userExists {
+		return "", "", nil, http.StatusConflict, errors.New("this display name is already taken")
+	}
+
+	newClient := models.Client{
+		Username:     req.DisplayName,
+		Email:        req.Email,
+		Password:     string(hashed),
+		AuthProvider: "local",
+		Status:       "active",
+	}
+	if err := repo.CreateClient(ctx, &newClient); err != nil {
+		if errors.Is(err, gorm.ErrDuplicatedKey) {
+			return "", "", nil, http.StatusConflict, errors.New("an account with this email or display name already exists")
+		}
+		return "", "", nil, http.StatusInternalServerError, fmt.Errorf("failed to create client account: %w", err)
+	}
+
+	var (
+		accessStr  string
+		refreshStr string
+	)
+	gPost, gPostCtx := errgroup.WithContext(ctx)
+	gPost.Go(func() error {
+		_, pErr := GetOrCreateProfile(gPostCtx, newClient.ID)
+		return pErr
+	})
+	gPost.Go(func() error {
+		var tErr error
+		accessStr, refreshStr, tErr = GenerateTokensForClient(gPostCtx, &newClient)
+		return tErr
+	})
+	if err := gPost.Wait(); err != nil {
+		return "", "", nil, http.StatusInternalServerError, fmt.Errorf("failed to complete registration setup: %w", err)
+	}
+
+	log.Printf("[SIGNUP] Direct account created: ID=%d, Username=%s, Email=%s", newClient.ID, newClient.Username, newClient.Email)
 	return accessStr, refreshStr, &newClient, http.StatusCreated, nil
 }

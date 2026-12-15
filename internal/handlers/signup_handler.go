@@ -6,6 +6,7 @@ import (
 
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/config"
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/dto"
+	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/models"
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/services"
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/utils"
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/utils/response"
@@ -68,7 +69,28 @@ func SignupVerifyHandler(c *gin.Context) {
 		return
 	}
 
-	// Set HTTP-only secure cookies for tokens
+	respondClientAuthSuccess(c, status, "Account created and verified successfully! Welcome aboard.", "Account created and verified successfully.", accessStr, refreshStr, clientRecord)
+}
+
+// SignupDirectHandler creates a local email/password account and issues JWT
+// tokens & cookies immediately (used when email OTP verification is bypassed).
+func SignupDirectHandler(c *gin.Context) {
+	var req dto.SignupSendCodeRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.Error(c, http.StatusBadRequest, fmt.Sprintf("Invalid input: %s", err.Error()))
+		return
+	}
+
+	accessStr, refreshStr, clientRecord, status, err := services.SignupDirectService(c.Request.Context(), &req)
+	if err != nil {
+		response.Error(c, status, err.Error())
+		return
+	}
+
+	respondClientAuthSuccess(c, status, "Account created successfully", "Account created successfully.", accessStr, refreshStr, clientRecord)
+}
+
+func respondClientAuthSuccess(c *gin.Context, status int, responseMsg, payloadMsg, accessStr, refreshStr string, clientRecord *models.Client) {
 	utils.SetClientAuthCookies(c, accessStr, refreshStr)
 
 	accessExpirySeconds := 30 * 24 * 60 * 60
@@ -89,12 +111,12 @@ func SignupVerifyHandler(c *gin.Context) {
 		}
 	}
 
-	response.Success(c, status, "Account created and verified successfully! Welcome aboard.", dto.LoginSuccessResponse{
+	response.Success(c, status, responseMsg, dto.LoginSuccessResponse{
 		AccessToken:  accessStr,
 		RefreshToken: refreshStr,
 		TokenType:    "Bearer",
 		ExpiresIn:    accessExpirySeconds,
 		Client:       clientResp,
-		Message:      "Account created and verified successfully.",
+		Message:      payloadMsg,
 	})
 }
