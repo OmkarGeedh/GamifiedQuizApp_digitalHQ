@@ -9,7 +9,7 @@ import (
 func GetClientByEmail(ctx context.Context, email string) (*models.Client, error) {
 	var client models.Client
 	err := GetDB().WithContext(ctx).
-		Where("email = ? AND status != ?", email, "deleted").
+		Where("LOWER(email) = LOWER(?) AND status != ?", email, "deleted").
 		First(&client).Error
 	if err != nil {
 		return nil, err
@@ -50,7 +50,12 @@ func GetClientByID(ctx context.Context, id int) (*models.Client, error) {
 }
 
 func CreateClient(ctx context.Context, client *models.Client) error {
-	return GetDB().WithContext(ctx).Create(client).Error
+	db := GetDB().WithContext(ctx)
+	if client != nil && client.Password == "" {
+		// Store NULL for OAuth-only accounts (migration 000011 dropped NOT NULL on password).
+		return db.Omit("password").Create(client).Error
+	}
+	return db.Create(client).Error
 }
 
 func UpdateClientRefreshToken(ctx context.Context, id int, refreshToken *string) error {
@@ -71,7 +76,7 @@ func CheckEmailExists(ctx context.Context, email string) (bool, error) {
 	var count int64
 	err := GetDB().WithContext(ctx).
 		Model(&models.Client{}).
-		Where("email = ? AND status != ?", email, "deleted").
+		Where("LOWER(email) = LOWER(?) AND status != ?", email, "deleted").
 		Count(&count).Error
 	if err != nil {
 		return false, err

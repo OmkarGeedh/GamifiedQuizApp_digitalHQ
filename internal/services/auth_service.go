@@ -93,10 +93,11 @@ func GoogleLoginService(ctx context.Context, req *dto.GoogleLoginRequest) (strin
 
 	payload, err := googleIDTokenValidator(ctx, req.IDToken, webClientID)
 	if err != nil || payload == nil {
+		log.Printf("[GOOGLE_LOGIN] ID token validation failed: %v", err)
 		return "", "", nil, http.StatusUnauthorized, errors.New("invalid or expired google id token")
 	}
 
-	emailVerified, _ := payload.Claims["email_verified"].(bool)
+	emailVerified := isEmailVerifiedClaim(payload.Claims["email_verified"])
 	emailRaw, _ := payload.Claims["email"].(string)
 	email := strings.ToLower(strings.TrimSpace(emailRaw))
 	if !emailVerified || email == "" {
@@ -145,25 +146,10 @@ func GoogleLoginService(ctx context.Context, req *dto.GoogleLoginRequest) (strin
 
 	// Create a new Client for first-time Google Sign-In users.
 	nameRaw, _ := payload.Claims["name"].(string)
-	baseUsername := strings.TrimSpace(nameRaw)
-	if baseUsername == "" {
-		baseUsername = strings.Split(email, "@")[0]
-	}
-	if len(baseUsername) > 80 {
-		baseUsername = strings.TrimSpace(baseUsername[:80])
-	}
+	baseUsername := normalizeGoogleBaseUsername(nameRaw, email)
 	username, uErr := resolveUniqueGoogleUsername(ctx, baseUsername)
 	if uErr != nil {
 		return "", "", nil, http.StatusInternalServerError, fmt.Errorf("failed to reserve username: %w", uErr)
-	}
-
-	randomBytes := make([]byte, 32)
-	if _, rErr := rand.Read(randomBytes); rErr != nil {
-		return "", "", nil, http.StatusInternalServerError, errors.New("failed to initialize account credentials")
-	}
-	hashedPwd, hErr := bcrypt.GenerateFromPassword([]byte(hex.EncodeToString(randomBytes)), bcrypt.DefaultCost)
-	if hErr != nil {
-		return "", "", nil, http.StatusInternalServerError, errors.New("failed to initialize account credentials")
 	}
 
 	var googleSubPtr *string
@@ -173,7 +159,6 @@ func GoogleLoginService(ctx context.Context, req *dto.GoogleLoginRequest) (strin
 	newClient := models.Client{
 		Username:     username,
 		Email:        email,
-		Password:     string(hashedPwd),
 		AuthProvider: "google",
 		GoogleSub:    googleSubPtr,
 		Status:       "active",
@@ -202,6 +187,34 @@ func GoogleLoginService(ctx context.Context, req *dto.GoogleLoginRequest) (strin
 
 	log.Printf("[GOOGLE_LOGIN] New client created: ID=%d, Username=%s, Email=%s", newClient.ID, newClient.Username, newClient.Email)
 	return accessStr, refreshStr, &newClient, http.StatusCreated, nil
+}
+
+func isEmailVerifiedClaim(val any) bool {
+	switch v := val.(type) {
+	case bool:
+		return v
+	case string:
+		return strings.EqualFold(strings.TrimSpace(v), "true")
+	default:
+		return false
+	}
+}
+
+func normalizeGoogleBaseUsername(nameRaw, email string) string {
+	base := strings.TrimSpace(nameRaw)
+	if len([]rune(base)) < 2 {
+		localPart := strings.TrimSpace(strings.Split(email, "@")[0])
+		if len([]rune(localPart)) >= 2 {
+			base = localPart
+		} else {
+			base = "Player"
+		}
+	}
+	runes := []rune(base)
+	if len(runes) > 80 {
+		base = strings.TrimSpace(string(runes[:80]))
+	}
+	return base
 }
 
 func resolveUniqueGoogleUsername(ctx context.Context, base string) (string, error) {

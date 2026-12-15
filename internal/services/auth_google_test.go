@@ -155,3 +155,80 @@ func TestGoogleLoginService_RejectsInvalidAndUnconfigured(t *testing.T) {
 		t.Fatalf("expected 401 for unverified email, got %d (%v)", status, err)
 	}
 }
+
+func TestGoogleLoginService_LinksCaseInsensitiveEmailAndProtectsPasswordLogin(t *testing.T) {
+	db := setupGoogleAuthTest(t, "test-web-client-id")
+
+	// Seed an existing local user with mixed-case email.
+	if err := db.Exec(
+		`INSERT INTO clients (username, email, password, auth_provider, status, full_name, created_at, updated_at)
+		 VALUES ('MixedUser', 'MixedCase@Example.com', 'hashed-pwd', 'local', 'active', 'MixedUser', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+	).Error; err != nil {
+		t.Fatalf("seed mixed-case client: %v", err)
+	}
+
+	prevValidator := googleIDTokenValidator
+	t.Cleanup(func() { googleIDTokenValidator = prevValidator })
+	googleIDTokenValidator = func(_ context.Context, tok, _ string) (*idtoken.Payload, error) {
+		if tok == "link-existing" {
+			return &idtoken.Payload{
+				Subject: "sub-mixed-1",
+				Claims: map[string]any{
+					"email":          "mixedcase@example.com",
+					"email_verified": "true",
+					"name":           "Mixed User",
+				},
+			}, nil
+		}
+		return &idtoken.Payload{
+			Subject: "sub-short-name",
+			Claims: map[string]any{
+				"email":          "shorty@example.com",
+				"email_verified": true,
+				"name":           "A",
+			},
+		}, nil
+	}
+
+	// 1. Existing mixed-case email user gets linked rather than creating a duplicate row.
+	_, _, linked, status, err := GoogleLoginService(
+		context.Background(),
+		&dto.GoogleLoginRequest{IDToken: "link-existing"},
+	)
+	if err != nil {
+		t.Fatalf("expected link to succeed, got %v", err)
+	}
+	if status != http.StatusOK {
+		t.Fatalf("expected 200 OK for linked user, got %d", status)
+	}
+	if linked.Username != "MixedUser" || linked.AuthProvider != "google" || linked.GoogleSub == nil || *linked.GoogleSub != "sub-mixed-1" {
+		t.Fatalf("unexpected linked user: %+v", linked)
+	}
+
+	// 2. New Google user with 1-char name falls back to email local part (>= 2 chars) and has NULL/empty password.
+	_, _, created, status, err := GoogleLoginService(
+		context.Background(),
+		&dto.GoogleLoginRequest{IDToken: "new-short"},
+	)
+	if err != nil {
+		t.Fatalf("expected new Google user creation, got %v", err)
+	}
+	if status != http.StatusCreated {
+		t.Fatalf("expected 201 Created, got %d", status)
+	}
+	if created.Username != "shorty" {
+		t.Fatalf("expected fallback username 'shorty', got %q", created.Username)
+	}
+	if created.Password != "" {
+		t.Fatalf("expected empty password for OAuth-only user, got non-empty")
+	}
+
+	// Password login on an OAuth-only account should direct user to Google Sign-In.
+	_, _, _, loginStatus, loginErr := LoginService(
+		context.Background(),
+		&dto.LoginRequest{Email: "shorty@example.com", Password: "any-password"},
+	)
+	if loginStatus != http.StatusUnauthorized || loginErr == nil || loginErr.Error() != "this account uses Google Sign-In. Please continue with Google" {
+		t.Fatalf("unexpected password login response for OAuth-only account: status=%d err=%v", loginStatus, loginErr)
+	}
+}
