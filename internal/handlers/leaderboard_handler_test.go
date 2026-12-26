@@ -32,6 +32,8 @@ func setupLeaderboardTestRouter() *gin.Engine {
 	} else if config.AppConfig.Server.JWTSecret == "" {
 		config.AppConfig.Server.JWTSecret = "test_secret_key_1234567890_abcdef"
 	}
+	// Other tests in this package load the environment, which switches bots on.
+	config.AppConfig.Leaderboard.BotsEnabled = false
 
 	registerRoutes := func(grp *gin.RouterGroup) {
 		grp.GET("/leaderboard", GetLeaderboardHandler)

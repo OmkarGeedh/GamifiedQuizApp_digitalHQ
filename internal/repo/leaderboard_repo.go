@@ -2,6 +2,7 @@ package repo
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -92,17 +93,30 @@ type dbLeaderboardRow struct {
 	LatestActivity *time.Time `gorm:"column:latest_activity"`
 }
 
-// GetLeaderboard retrieves a ranked, filtered, paginated leaderboard.
-func GetLeaderboard(ctx context.Context, filter *dto.LeaderboardFilterDTO, currentClientID int) (*dto.LeaderboardResponseDTO, error) {
+// LeaderboardBot is a computed leaderboard row, already scored for the requested
+// filter. Bots have no row in clients. The JSON names are the columns the
+// leaderboard query reads.
+type LeaderboardBot struct {
+	ClientID       int       `json:"client_id"` // negative, so never a real client
+	UserID         string    `json:"user_id"`
+	DisplayName    string    `json:"display_name"`
+	AvatarID       string    `json:"avatar_id"`
+	Score          int       `json:"score"`
+	LatestActivity time.Time `json:"latest_activity"`
+}
+
+// GetLeaderboard retrieves a ranked, filtered, paginated leaderboard of the active
+// clients and the given bots.
+func GetLeaderboard(ctx context.Context, filter *dto.LeaderboardFilterDTO, currentClientID int, bots []LeaderboardBot) (*dto.LeaderboardResponseDTO, error) {
 	db := GetDB()
 	if db == nil {
-		return getLeaderboardInMemory(filter, currentClientID)
+		return getLeaderboardInMemory(filter, currentClientID, bots)
 	}
-	return getLeaderboardFromDB(ctx, db, filter, currentClientID)
+	return getLeaderboardFromDB(ctx, db, filter, currentClientID, bots)
 }
 
 // getLeaderboardFromDB executes an authoritative, indexed CTE query in PostgreSQL.
-func getLeaderboardFromDB(ctx context.Context, db *gorm.DB, filter *dto.LeaderboardFilterDTO, currentClientID int) (*dto.LeaderboardResponseDTO, error) {
+func getLeaderboardFromDB(ctx context.Context, db *gorm.DB, filter *dto.LeaderboardFilterDTO, currentClientID int, bots []LeaderboardBot) (*dto.LeaderboardResponseDTO, error) {
 	// 1. Build parameterized filter conditions
 	var whereConditions []string
 	var args []interface{}
@@ -131,20 +145,32 @@ func getLeaderboardFromDB(ctx context.Context, db *gorm.DB, filter *dto.Leaderbo
 		subqueryWhere = "WHERE " + strings.Join(whereConditions, " AND ")
 	}
 
+	// The bots are one JSON array parameter, after the filter's parameters.
+	if bots == nil {
+		bots = []LeaderboardBot{} // "[]": jsonb_to_recordset rejects "null"
+	}
+	botsJSON, err := json.Marshal(bots)
+	if err != nil {
+		return nil, fmt.Errorf("failed to encode leaderboard bots: %w", err)
+	}
+	args = append(args, string(botsJSON))
+
 	// 2. Count total eligible active users
 	var totalCount int64
-	err := db.WithContext(ctx).
+	err = db.WithContext(ctx).
 		Table("clients").
 		Where("status = ?", "active").
 		Count(&totalCount).Error
 	if err != nil {
 		return nil, fmt.Errorf("failed to count eligible users: %w", err)
 	}
+	totalCount += int64(len(bots))
 
 	offset := (filter.Page - 1) * filter.PageSize
 
 	// 3. CTE query with deterministic tie-breaking:
-	// Order by score DESC, latest_activity DESC NULLS LAST, display_name ASC, client_id ASC
+	// Order by score DESC, real players before bots, latest_activity DESC NULLS LAST,
+	// display_name ASC, client_id ASC
 	cteQuery := `
 WITH user_scores AS (
     SELECT 
@@ -155,7 +181,7 @@ WITH user_scores AS (
     ` + subqueryWhere + `
     GROUP BY client_id
 ),
-ranked_leaderboard AS (
+players AS (
     SELECT 
         c.id AS client_id,
         c.uuid::text AS user_id,
@@ -164,16 +190,29 @@ ranked_leaderboard AS (
         c.avatar_url,
         COALESCE(s.score, 0)::int AS score,
         s.latest_activity,
-        ROW_NUMBER() OVER (
-            ORDER BY 
-                COALESCE(s.score, 0) DESC,
-                s.latest_activity DESC NULLS LAST,
-                COALESCE(NULLIF(TRIM(c.full_name), ''), NULLIF(TRIM(c.username), ''), 'Player') ASC,
-                c.id ASC
-        ) AS rank
+        false AS is_bot
     FROM clients c
     LEFT JOIN user_scores s ON s.client_id = c.id
     WHERE c.status = 'active'
+    UNION ALL
+    SELECT client_id, user_id, display_name, avatar_id, NULL, score, latest_activity, true
+    FROM jsonb_to_recordset(?::jsonb) AS bots (
+        client_id int, user_id text, display_name text, avatar_id text,
+        score int, latest_activity timestamptz
+    )
+),
+ranked_leaderboard AS (
+    SELECT 
+        *,
+        ROW_NUMBER() OVER (
+            ORDER BY 
+                score DESC,
+                is_bot ASC,
+                latest_activity DESC NULLS LAST,
+                display_name ASC,
+                client_id ASC
+        ) AS rank
+    FROM players
 )
 `
 
@@ -249,7 +288,7 @@ SELECT rank FROM ranked_leaderboard WHERE client_id = ?
 
 // getLeaderboardInMemory implements the exact same ranking, tie-breaking, filtering,
 // and pagination rules in memory for hermetic testing and DB-less environments.
-func getLeaderboardInMemory(filter *dto.LeaderboardFilterDTO, currentClientID int) (*dto.LeaderboardResponseDTO, error) {
+func getLeaderboardInMemory(filter *dto.LeaderboardFilterDTO, currentClientID int, bots []LeaderboardBot) (*dto.LeaderboardResponseDTO, error) {
 	memLeaderboardMu.RLock()
 	defer memLeaderboardMu.RUnlock()
 
@@ -265,6 +304,7 @@ func getLeaderboardInMemory(filter *dto.LeaderboardFilterDTO, currentClientID in
 		avatarURL      *string
 		score          int
 		latestActivity *time.Time
+		isBot          bool
 	}
 
 	var candidates []candidate
@@ -339,17 +379,32 @@ func getLeaderboardInMemory(filter *dto.LeaderboardFilterDTO, currentClientID in
 			latestActivity: latest,
 		})
 	}
+	for _, b := range bots {
+		candidates = append(candidates, candidate{
+			clientID:       b.ClientID,
+			userID:         b.UserID,
+			displayName:    b.DisplayName,
+			avatarID:       b.AvatarID,
+			score:          b.Score,
+			latestActivity: &b.LatestActivity,
+			isBot:          true,
+		})
+	}
 
 	totalCount := int64(len(candidates))
 
 	// 2. Deterministic sort:
 	// a. score DESC
-	// b. latestActivity DESC (non-nil before nil)
-	// c. displayName ASC
-	// d. clientID ASC
+	// b. real players before bots
+	// c. latestActivity DESC (non-nil before nil)
+	// d. displayName ASC
+	// e. clientID ASC
 	sort.Slice(candidates, func(i, j int) bool {
 		if candidates[i].score != candidates[j].score {
 			return candidates[i].score > candidates[j].score
+		}
+		if candidates[i].isBot != candidates[j].isBot {
+			return !candidates[i].isBot
 		}
 		// Tie-breaker: latest qualifying activity
 		if candidates[i].latestActivity != nil && candidates[j].latestActivity != nil {

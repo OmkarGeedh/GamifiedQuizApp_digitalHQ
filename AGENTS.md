@@ -71,6 +71,19 @@ Sudden Death HTTP turns live in `internal/ws/turns.go` and return ordered events
 
 Sessions have a 5-minute inactivity TTL (`services.SessionInactivityTTL`), refreshed on activity.
 
+## Leaderboard bots
+
+25 bots with Indian names are ranked among the real players on `GET /leaderboard` (`internal/services/leaderboard_bots.go`).
+
+- **Calculated, never stored.** A bot's games on a day come from a random generator seeded with its name and the UTC date, so every instance agrees and there is no daily job (AppSail scales to zero). Bots have no `clients` or `leaderboard_game_results` rows: they can't log in, earn rewards or show up in analytics. Keep it that way.
+- Their games use the real scoring functions, so a scoring change moves the bots too. Weekly average: about 2,600 points for the top bot and 740 for the middle one (`TestLeaderboardBots_MediumDifficulty`).
+- "All Time" counts only a bot's last 30 days, so real players can overtake for good. A real player wins a tie. A bot with no points for the chosen filter is left out.
+- `repo.GetLeaderboard` ranks them in the same query as the players (`jsonb_to_recordset`); keep the in-memory version in step.
+- **Not labelled in the app** (product decision, 2026-12-26). The API's `user_id` is `bot-01`, `bot-02`…, so the app can label them later without a backend change.
+- To add a bot, append a line to `leaderboardBotRoster`. When a subject gains a game or a new subject is added, update `botSubjects`.
+- `LEADERBOARD_BOTS_ENABLED=false` switches them off (default `true`).
+- `weeklyRank` in `GET /profile` counts real players only; the app does not show it.
+
 ## Daily goals
 
 `GET /daily-goals` and `POST /daily-goals/claim` (`docs/daily_goals.md`). Goals live in `services.DailyGoals`; progress is counted from `leaderboard_game_results` for the UTC day (no table of its own). A claim is a `wallet_ledger` row (`daily_goal_reward`, reference `dg:<goal>:<YYYYMMDD>`) written under a per-player advisory lock, so it pays once per day. Wallet credit accepts only the app-reported rewards in `dto.ClientRewardRules` (`spin_wheel`, `chest_reward_*`), each with a per-credit and a daily cap enforced in SQL; debit and credit are rate limited per player (`middleware.RateLimitPerClient`).

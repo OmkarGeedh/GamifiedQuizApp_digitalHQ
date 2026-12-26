@@ -225,12 +225,20 @@ func (c *Config) ProductionSecretProblems() (fatal []string, warnings []string) 
 	return fatal, warnings
 }
 
+// LeaderboardConfig holds the leaderboard settings.
+type LeaderboardConfig struct {
+	// BotsEnabled adds the computed bot players to the leaderboard
+	// (LEADERBOARD_BOTS_ENABLED, default true).
+	BotsEnabled bool
+}
+
 type Config struct {
-	Server   ServerConfig
-	Database DatabaseConfig
-	Redis    RedisConfig
-	Billing  BillingConfig
-	Ads      AdsConfig
+	Server      ServerConfig
+	Database    DatabaseConfig
+	Redis       RedisConfig
+	Billing     BillingConfig
+	Ads         AdsConfig
+	Leaderboard LeaderboardConfig
 }
 
 // IsProduction returns true when running in production environment
@@ -373,6 +381,9 @@ func LoadEnv() error {
 			DevAutoFulfill:        !isProd && os.Getenv("ADS_DEV_AUTO_FULFILL") == "true",
 			MaxAdContentRating:    strings.ToUpper(getEnv("ADS_MAX_CONTENT_RATING", "G")),
 			AgeTreatment:          strings.ToLower(getEnv("ADS_AGE_TREATMENT", "teen")),
+		},
+		Leaderboard: LeaderboardConfig{
+			BotsEnabled: getEnv("LEADERBOARD_BOTS_ENABLED", "true") == "true",
 		},
 	}
 
