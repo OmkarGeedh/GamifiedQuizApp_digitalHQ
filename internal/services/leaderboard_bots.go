@@ -76,6 +76,12 @@ var leaderboardBotRoster = []leaderboardBot{
 	{"Samarth Naik", "robot", 11, botRare},
 	{"Sakshi More", "user", 12, botRare},
 	{"Dhruv Trivedi", "ninja", 11, botRare},
+
+	{"Sanika Phadke", "owl", 12, botStrong},
+	{"Harini Raghavan", "wizard", 12, botStrong},
+	{"Ayesha Ansari", "fox", 12, botStrong},
+	{"Simran Arora", "ninja", 12, botStrong},
+	{"Mahi Solanki", "user", 12, botStrong},
 }
 
 type botSubject struct {

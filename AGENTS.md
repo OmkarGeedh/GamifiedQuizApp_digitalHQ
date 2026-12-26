@@ -73,10 +73,10 @@ Sessions have a 5-minute inactivity TTL (`services.SessionInactivityTTL`), refre
 
 ## Leaderboard bots
 
-25 bots with Indian names are ranked among the real players on `GET /leaderboard` (`internal/services/leaderboard_bots.go`).
+30 bots with Indian names are ranked among the real players on `GET /leaderboard` (`internal/services/leaderboard_bots.go`).
 
 - **Calculated, never stored.** A bot's games on a day come from a random generator seeded with its name and the UTC date, so every instance agrees and there is no daily job (AppSail scales to zero). Bots have no `clients` or `leaderboard_game_results` rows: they can't log in, earn rewards or show up in analytics. Keep it that way.
-- Their games use the real scoring functions, so a scoring change moves the bots too. Weekly average: about 2,600 points for the top bot and 740 for the middle one (`TestLeaderboardBots_MediumDifficulty`).
+- Their games use the real scoring functions, so a scoring change moves the bots too. Weekly average: about 3,000 points for the top bot and 940 for the middle one (`TestLeaderboardBots_MediumDifficulty`).
 - "All Time" counts only a bot's last 30 days, so real players can overtake for good. A real player wins a tie. A bot with no points for the chosen filter is left out.
 - `repo.GetLeaderboard` ranks them in the same query as the players (`jsonb_to_recordset`); keep the in-memory version in step.
 - **Not labelled in the app** (product decision, 2026-12-26). The API's `user_id` is `bot-01`, `bot-02`…, so the app can label them later without a backend change.

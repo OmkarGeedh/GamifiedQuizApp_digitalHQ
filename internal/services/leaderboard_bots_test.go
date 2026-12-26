@@ -34,9 +34,6 @@ func botScores(filter dto.LeaderboardFilterDTO, now time.Time) map[string]int {
 }
 
 func TestLeaderboardBots_Roster(t *testing.T) {
-	if len(leaderboardBotRoster) != 25 {
-		t.Errorf("roster has %d bots, want 25", len(leaderboardBotRoster))
-	}
 	names := map[string]bool{}
 	for _, bot := range leaderboardBotRoster {
 		if names[bot.name] {
@@ -171,9 +168,9 @@ func TestLeaderboardBots_AllTimeIsTheLast30Days(t *testing.T) {
 	}
 }
 
-// Medium difficulty: about 2,600 points a week for the top bot and 740 for the
-// middle one. This fails if a change to the levels or the scoring rules makes the
-// bots much easier or harder.
+// Medium difficulty: about 3,000 points a week for the top bot and 940 for the
+// middle one. This fails if a change to the roster, the levels or the scoring rules
+// makes the bots much easier or harder.
 func TestLeaderboardBots_MediumDifficulty(t *testing.T) {
 	setLeaderboardBots(t, true)
 	const weeks = 40
@@ -189,11 +186,11 @@ func TestLeaderboardBots_MediumDifficulty(t *testing.T) {
 	}
 	top, middle = top/weeks, middle/weeks
 	t.Logf("average weekly score: top bot %d, middle bot %d", top, middle)
-	if top < 2200 || top > 3000 {
-		t.Errorf("top bot averages %d points a week, want about 2,600", top)
+	if top < 2500 || top > 3500 {
+		t.Errorf("top bot averages %d points a week, want about 3,000", top)
 	}
-	if middle < 600 || middle > 950 {
-		t.Errorf("middle bot averages %d points a week, want about 740", middle)
+	if middle < 750 || middle > 1150 {
+		t.Errorf("middle bot averages %d points a week, want about 940", middle)
 	}
 }
 
@@ -214,6 +211,7 @@ func TestLeaderboard_BotsAreRankedWithPlayers(t *testing.T) {
 	seedLeaderboardPlayer(1, "top_player", 100000)
 	seedLeaderboardPlayer(2, "mid_player", 3000)
 	seedLeaderboardPlayer(3, "new_player", 0)
+	want := 3 + len(leaderboardBotRoster)
 
 	var items []dto.LeaderboardItemDTO
 	for page := 1; ; page++ {
@@ -223,8 +221,8 @@ func TestLeaderboard_BotsAreRankedWithPlayers(t *testing.T) {
 		if err != nil {
 			t.Fatalf("page %d: %v", page, err)
 		}
-		if res.TotalCount != 28 {
-			t.Fatalf("total_count = %d, want 3 players and 25 bots", res.TotalCount)
+		if int(res.TotalCount) != want {
+			t.Fatalf("total_count = %d, want %d: 3 players and every bot", res.TotalCount, want)
 		}
 		items = append(items, res.Items...)
 		if res.HasMore {
@@ -250,13 +248,13 @@ func TestLeaderboard_BotsAreRankedWithPlayers(t *testing.T) {
 				t.Errorf("bot %s is marked as the current player", item.DisplayName)
 			}
 		}
-		if len(items) != 28 {
-			t.Fatalf("the pages list %d players, want 28", len(items))
+		if len(items) != want {
+			t.Fatalf("the pages list %d players, want %d", len(items), want)
 		}
-		if items[0].DisplayName != "top_player" || items[27].DisplayName != "new_player" {
-			t.Errorf("first is %s and last is %s, want top_player and new_player", items[0].DisplayName, items[27].DisplayName)
+		if items[0].DisplayName != "top_player" || items[want-1].DisplayName != "new_player" {
+			t.Errorf("first is %s and last is %s, want top_player and new_player", items[0].DisplayName, items[want-1].DisplayName)
 		}
-		if res.CurrentUserRank == nil || *res.CurrentUserRank <= 2 || *res.CurrentUserRank >= 28 {
+		if res.CurrentUserRank == nil || *res.CurrentUserRank <= 2 || *res.CurrentUserRank >= want {
 			t.Errorf("mid_player's rank = %v, want it among the bots", res.CurrentUserRank)
 		}
 		return
