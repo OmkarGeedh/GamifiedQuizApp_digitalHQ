@@ -261,10 +261,14 @@ func UpdateSession(ctx context.Context, session *models.GameSession) error {
 	return CacheSession(ctx, session)
 }
 
-// AbandonInactiveSessions cleans up expired in-memory sessions (handled automatically by Redis TTL).
+// AbandonInactiveSessions frees the memory of old sessions and answer locks when the
+// server runs without Redis (Redis expires them by itself). No database work.
+// Sessions are kept for several TTLs: an MCQ game is saved only at its start and end,
+// so a slow but honest game must still find its session when it finishes.
 func AbandonInactiveSessions(ctx context.Context, ttl time.Duration) (int64, error) {
-	// With Redis TTL, expired sessions self-destruct automatically. 0 DB work needed.
-	return 0, nil
+	cutoff := time.Now().Add(-6 * ttl)
+	cache.SweepAnswerLocks(cutoff)
+	return sweepMemorySessions(cutoff), nil
 }
 
 // --- History Repository ---

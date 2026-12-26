@@ -86,6 +86,17 @@ func SetJSON(ctx context.Context, key string, v any, ttl time.Duration) error {
 	return config.RedisClient.Set(ctx, key, data, ttl).Err()
 }
 
+// SweepAnswerLocks drops in-memory answer locks taken before cutoff. With Redis
+// the locks expire by themselves and this map stays empty.
+func SweepAnswerLocks(cutoff time.Time) {
+	memAnswerLocks.Range(func(key, takenAt any) bool {
+		if takenAt.(time.Time).Before(cutoff) {
+			memAnswerLocks.CompareAndDelete(key, takenAt)
+		}
+		return true
+	})
+}
+
 // AcquireAnswerLock attempts to acquire an atomic lock to prevent duplicate answer submissions in < 0.1ms.
 // Returns true if lock was acquired; false if duplicate detected.
 func AcquireAnswerLock(ctx context.Context, sessionID, questionCode string) bool {

@@ -30,9 +30,35 @@ type ActiveSessionInfo struct {
 
 // In-memory fallbacks when Redis is not available (e.g. offline unit testing)
 var (
-	memSessionStore sync.Map // map[string]*models.GameSession
+	memSessionStore sync.Map // map[string]*memSession
 	memActiveStore  sync.Map // map[int]*ActiveSessionInfo
 )
+
+// memSession is a session in the in-memory fallback, with when it was last saved.
+type memSession struct {
+	session *models.GameSession
+	savedAt time.Time
+}
+
+// sweepMemorySessions drops in-memory sessions last saved before cutoff, and the
+// active-game pointers left without a session. It returns how many sessions went.
+// With Redis both expire by themselves and these maps stay empty.
+func sweepMemorySessions(cutoff time.Time) int64 {
+	var removed int64
+	memSessionStore.Range(func(id, entry any) bool {
+		if entry.(*memSession).savedAt.Before(cutoff) && memSessionStore.CompareAndDelete(id, entry) {
+			removed++
+		}
+		return true
+	})
+	memActiveStore.Range(func(clientID, info any) bool {
+		if _, ok := memSessionStore.Load(info.(*ActiveSessionInfo).SessionID); !ok {
+			memActiveStore.CompareAndDelete(clientID, info)
+		}
+		return true
+	})
+	return removed
+}
 
 // cachedSessionWrapper explicitly preserves QuestionsState across JSON serialization
 // because GameSession tags QuestionsState with json:"-".
@@ -50,7 +76,7 @@ func CacheSession(ctx context.Context, session *models.GameSession) error {
 	if config.RedisClient == nil {
 		// Deep clone or store directly in memory
 		cloned := *session
-		memSessionStore.Store(session.ID, &cloned)
+		memSessionStore.Store(session.ID, &memSession{session: &cloned, savedAt: time.Now()})
 		return nil
 	}
 
@@ -78,8 +104,7 @@ func GetCachedSession(ctx context.Context, sessionID string) (*models.GameSessio
 		if !ok || val == nil {
 			return nil, false
 		}
-		sess := val.(*models.GameSession)
-		cloned := *sess
+		cloned := *val.(*memSession).session
 		return &cloned, true
 	}
 

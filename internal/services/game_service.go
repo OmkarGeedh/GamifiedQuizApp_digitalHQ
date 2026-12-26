@@ -95,7 +95,7 @@ func ClearSessionTTL(ctx context.Context, sessionID string) {
 	}
 }
 
-// StartSessionTTLSweeper runs a periodic background sweeper that marks inactive sessions (>5m) as abandoned.
+// StartSessionTTLSweeper periodically frees old sessions kept in memory (only when running without Redis).
 func StartSessionTTLSweeper(ctx context.Context, interval time.Duration) {
 	if interval <= 0 {
 		interval = 1 * time.Minute
@@ -113,7 +113,7 @@ func StartSessionTTLSweeper(ctx context.Context, interval time.Duration) {
 				if err != nil {
 					log.Printf("[SessionTTLSweeper] Error sweeping inactive sessions: %v\n", err)
 				} else if count > 0 {
-					log.Printf("[SessionTTLSweeper] Abandoned %d inactive quiz sessions (> %v without activity)\n", count, SessionInactivityTTL)
+					log.Printf("[SessionTTLSweeper] Freed %d old in-memory quiz sessions\n", count)
 				}
 			}
 		}
