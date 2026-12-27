@@ -54,6 +54,7 @@ func generateTestToken(clientID int) string {
 		"sub":       clientID,
 		"client_id": clientID,
 		"exp":       time.Now().Add(1 * time.Hour).Unix(),
+		"jti":       "leaderboard-test",
 	})
 	tokenString, _ := token.SignedString(secret)
 	return tokenString

@@ -92,7 +92,7 @@ func GetWalletTransactionsHandler(c *gin.Context) {
 	limit, _ := strconv.Atoi(limitStr)
 	offset, _ := strconv.Atoi(offsetStr)
 
-	res, status, err := services.GetWalletTransactions(c.Request.Context(), clientID, limit, offset)
+	res, status, err := services.GetWalletTransactions(c.Request.Context(), clientID, limit, offset, c.Query("cursor"))
 	if err != nil {
 		response.Error(c, status, err.Error())
 		return

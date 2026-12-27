@@ -19,22 +19,6 @@ func TestCache_RedisNilResilience(t *testing.T) {
 
 	ctx := context.Background()
 
-	// 1. Leaderboard cache functions should not panic when Redis is nil
-	if err := UpdateWeeklyLeaderboard(ctx, 10, 50); err != nil {
-		t.Fatalf("expected nil error from UpdateWeeklyLeaderboard when Redis is nil, got %v", err)
-	}
-	rank, err := GetWeeklyRank(ctx, 10)
-	if err == nil || rank != 0 {
-		t.Fatalf("expected error and rank 0 when Redis is nil, got rank=%d, err=%v", rank, err)
-	}
-	entries, err := GetTopLeaderboard(ctx, 10)
-	if err != nil || entries != nil {
-		t.Fatalf("expected nil entries and nil error when Redis is nil")
-	}
-	if err := RebuildWeeklyLeaderboard(ctx, []LeaderboardEntry{{ClientID: 10, Score: 100, Rank: 1}}); err != nil {
-		t.Fatalf("expected nil error from RebuildWeeklyLeaderboard when Redis is nil, got %v", err)
-	}
-
 	// 2. Profile cache functions should return false/nil gracefully
 	profile, ok := GetCachedProfile(ctx, 10)
 	if ok || profile != nil {

@@ -370,13 +370,7 @@ func (gs *GameSession) handleAnswer(ctx context.Context, rawData json.RawMessage
 	})
 
 	// Asynchronously persist answer history so database disk I/O does not delay client feedback
-	go func(rec *models.UserQuestionHistory) {
-		bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := repo.RecordAnswer(bgCtx, rec); err != nil {
-			log.Printf("[ws] session %s: async persist answer failed for %s: %v", gs.ID, rec.QuestionCode, err)
-		}
-	}(historyRecord)
+	repo.RecordAnswerAsync(historyRecord)
 
 	// Sudden Death: the first genuinely wrong answer ends the run. Skips are
 	// excluded on purpose — a skip is a purchased power-up that bypasses a
@@ -429,13 +423,7 @@ func (gs *GameSession) handleTimeout(ctx context.Context, tTimer *time.Timer) {
 	})
 
 	// Asynchronously persist timeout
-	go func(rec *models.UserQuestionHistory) {
-		bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := repo.RecordAnswer(bgCtx, rec); err != nil {
-			log.Printf("[ws] session %s: async persist timeout failed for %s: %v", gs.ID, rec.QuestionCode, err)
-		}
-	}(historyRecord)
+	repo.RecordAnswerAsync(historyRecord)
 
 	// Sudden Death: letting the clock run out scores exactly like a wrong
 	// answer (zero points, streak reset), so it eliminates too. The player does

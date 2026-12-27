@@ -251,7 +251,7 @@ To ensure persistent WebSockets don't keep the instance awake indefinitely:
    ```
 
 3. **Automated Server Sweeper**:
-   The backend's built-in [`services.StartSessionTTLSweeper`](../internal/services/session_sweeper.go) runs every 60 seconds and terminates sessions with >5 minutes of player inactivity.
+   The backend's built-in `services.StartSessionTTLSweeper` ([`game_service.go`](../internal/services/game_service.go)) runs every 60 seconds and, without Redis, frees the memory of games started more than 30 minutes ago.
 
 ---
 

@@ -231,10 +231,11 @@ func ChangePasswordRequestHandler(c *gin.Context) {
 		return
 	}
 
-	response.Success(c, status, "OTP generated successfully. Verify to confirm password change.", gin.H{
-		"message": "OTP generated successfully. Verify to confirm password change.",
-		"otp":     otp,
-	})
+	data := gin.H{"message": "OTP generated successfully. Verify to confirm password change."}
+	if otp != "" { // empty in production
+		data["otp"] = otp
+	}
+	response.Success(c, status, "OTP generated successfully. Verify to confirm password change.", data)
 }
 
 func ChangePasswordVerifyHandler(c *gin.Context) {
@@ -261,67 +262,4 @@ func ChangePasswordVerifyHandler(c *gin.Context) {
 	}
 
 	response.Success(c, status, "Password updated successfully", gin.H{})
-}
-
-func ForgotPasswordRequestHandler(c *gin.Context) {
-	var req dto.ForgotPasswordRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.Error(c, http.StatusBadRequest, fmt.Sprintf("Invalid input: %s", err.Error()))
-		return
-	}
-	if err := req.Validate(); err != nil {
-		response.Error(c, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	token, status, err := services.ForgotPasswordRequestService(c.Request.Context(), &req)
-	if err != nil {
-		response.Error(c, status, err.Error())
-		return
-	}
-
-	response.Success(c, status, "Password reset token/link generated successfully", gin.H{
-		"message": "Password reset token/link generated successfully",
-		"token":   token,
-	})
-}
-
-func ForgotPasswordVerifyTokenHandler(c *gin.Context) {
-	var req dto.ForgotPasswordVerifyTokenRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.Error(c, http.StatusBadRequest, fmt.Sprintf("Invalid input: %s", err.Error()))
-		return
-	}
-	if err := req.Validate(); err != nil {
-		response.Error(c, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	status, err := services.ForgotPasswordVerifyTokenService(c.Request.Context(), &req)
-	if err != nil {
-		response.Error(c, status, err.Error())
-		return
-	}
-
-	response.Success(c, status, "Reset token is valid", gin.H{})
-}
-
-func ResetPasswordVerifyHandler(c *gin.Context) {
-	var req dto.ResetPasswordVerifyRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.Error(c, http.StatusBadRequest, fmt.Sprintf("Invalid input: %s", err.Error()))
-		return
-	}
-	if err := req.Validate(); err != nil {
-		response.Error(c, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	status, err := services.ResetPasswordVerifyService(c.Request.Context(), &req)
-	if err != nil {
-		response.Error(c, status, err.Error())
-		return
-	}
-
-	response.Success(c, status, "Password has been reset successfully", gin.H{})
 }

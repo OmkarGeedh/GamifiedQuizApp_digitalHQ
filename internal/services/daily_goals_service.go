@@ -10,6 +10,7 @@ import (
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/dto"
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/models"
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/repo"
+	"golang.org/x/sync/errgroup"
 )
 
 // dailyGoalKind says what a goal counts.
@@ -88,17 +89,29 @@ func GetDailyGoals(ctx context.Context, clientID int) (*dto.DailyGoalsResponseDT
 	now := dailyGoalsNow()
 	start, end := dayBoundsUTC(now)
 
-	p, err := repo.GetDailyProgress(ctx, clientID, start, end)
-	if err != nil {
-		return nil, http.StatusInternalServerError, fmt.Errorf("failed to fetch daily progress: %w", err)
-	}
 	refs := make([]string, len(DailyGoals))
 	for i, g := range DailyGoals {
 		refs[i] = dailyGoalRef(g.ID, start)
 	}
-	claimed, err := repo.ClaimedDailyGoals(ctx, clientID, refs)
-	if err != nil {
-		return nil, http.StatusInternalServerError, fmt.Errorf("failed to fetch claimed goals: %w", err)
+	var (
+		p       repo.DailyProgress
+		claimed map[string]bool
+	)
+	g, gCtx := errgroup.WithContext(ctx)
+	g.Go(func() (err error) {
+		if p, err = repo.GetDailyProgress(gCtx, clientID, start, end); err != nil {
+			return fmt.Errorf("failed to fetch daily progress: %w", err)
+		}
+		return nil
+	})
+	g.Go(func() (err error) {
+		if claimed, err = repo.ClaimedDailyGoals(gCtx, clientID, refs); err != nil {
+			return fmt.Errorf("failed to fetch claimed goals: %w", err)
+		}
+		return nil
+	})
+	if err := g.Wait(); err != nil {
+		return nil, http.StatusInternalServerError, err
 	}
 
 	return &dto.DailyGoalsResponseDTO{

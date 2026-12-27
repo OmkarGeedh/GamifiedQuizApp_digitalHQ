@@ -34,19 +34,30 @@ func GetProfileByClientID(ctx context.Context, clientID int) (*models.Profile, e
 	return &profile, nil
 }
 
-func UpdateProfile(ctx context.Context, profile *models.Profile) error {
+// UpdateProfileColumns writes only the named columns. Balances, XP and
+// level change concurrently and must never be written from a profile read
+// earlier (it may be a cached copy).
+func UpdateProfileColumns(ctx context.Context, profile *models.Profile, columns ...string) error {
 	db := GetDB()
 	if db == nil {
 		return nil
 	}
-	if err := db.WithContext(ctx).Save(profile).Error; err != nil {
+	if err := updateProfileColumns(db.WithContext(ctx), profile, columns); err != nil {
 		return err
 	}
-	if profile != nil {
-		_ = cache.InvalidateCachedProfile(ctx, profile.ClientID)
-	}
+	_ = cache.InvalidateCachedProfile(ctx, profile.ClientID)
 	return nil
 }
+
+func updateProfileColumns(db *gorm.DB, profile *models.Profile, columns []string) error {
+	return db.Model(&models.Profile{}).
+		Where("id = ?", profile.ClientID).
+		Select(append([]string{"updated_at"}, columns...)).
+		Updates(profile).Error
+}
+
+// editableProfileColumns are the columns the profile screens may change.
+var editableProfileColumns = []string{"full_name", "avatar_id", "avatar_url", "class", "board", "subjects", "is_onboarded"}
 
 // ErrDisplayNameTaken is returned when another client already owns the display name.
 var ErrDisplayNameTaken = errors.New("display name already taken")
@@ -61,7 +72,7 @@ func SaveProfileWithDisplayName(ctx context.Context, profile *models.Profile, di
 	if db == nil {
 		return errors.New("database unavailable")
 	}
-	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := inTx(ctx, func(tx *gorm.DB) error {
 		if displayName != nil {
 			profile.FullName = *displayName
 			if err := tx.Model(&models.Client{}).
@@ -70,7 +81,7 @@ func SaveProfileWithDisplayName(ctx context.Context, profile *models.Profile, di
 				return err
 			}
 		}
-		return tx.Save(profile).Error
+		return updateProfileColumns(tx, profile, editableProfileColumns)
 	})
 	if err != nil {
 		if errors.Is(err, gorm.ErrDuplicatedKey) {
@@ -133,72 +144,4 @@ func GetLast7DaysStreak(ctx context.Context, clientID int) ([]dto.DayStreakDTO, 
 		}
 	}
 	return result, nil
-}
-
-// CalculateWeeklyRank returns the player's 1-based weekly leaderboard rank.
-// If clientID is provided, it attempts to read from Redis Sorted Set in < 0.2ms.
-// Falls back to PostgreSQL COUNT(*) on cache miss or when Redis is unavailable.
-func CalculateWeeklyRank(ctx context.Context, weeklyScore int, clientID ...int) (int, error) {
-	if len(clientID) > 0 && clientID[0] > 0 {
-		if rank, err := cache.GetWeeklyRank(ctx, clientID[0]); err == nil && rank > 0 {
-			return rank, nil
-		}
-	}
-
-	db := GetDB()
-	if db == nil {
-		return 1, nil
-	}
-	var count int64
-	err := db.WithContext(ctx).
-		Model(&models.Profile{}).
-		Where("weekly_score > ?", weeklyScore).
-		Count(&count).Error
-	if err != nil {
-		return 1, err
-	}
-	return int(count) + 1, nil
-}
-
-// RebuildWeeklyLeaderboardFromDB queries the clients table for all players
-// with weekly_score > 0 and repopulates the Redis WeeklyLeaderboardKey Sorted Set.
-func RebuildWeeklyLeaderboardFromDB(ctx context.Context) (int, error) {
-	db := GetDB()
-	if db == nil {
-		return 0, nil
-	}
-
-	type PlayerScore struct {
-		ClientID    int `gorm:"column:client_id"`
-		WeeklyScore int `gorm:"column:weekly_score"`
-	}
-
-	var scores []PlayerScore
-	err := db.WithContext(ctx).
-		Model(&models.Profile{}).
-		Select("id AS client_id, weekly_score").
-		Where("weekly_score > 0").
-		Order("weekly_score DESC").
-		Find(&scores).Error
-	if err != nil {
-		return 0, err
-	}
-
-	if len(scores) == 0 {
-		return 0, nil
-	}
-
-	entries := make([]cache.LeaderboardEntry, len(scores))
-	for i, s := range scores {
-		entries[i] = cache.LeaderboardEntry{
-			ClientID: s.ClientID,
-			Score:    float64(s.WeeklyScore),
-			Rank:     i + 1,
-		}
-	}
-
-	if err := cache.RebuildWeeklyLeaderboard(ctx, entries); err != nil {
-		return 0, err
-	}
-	return len(entries), nil
 }

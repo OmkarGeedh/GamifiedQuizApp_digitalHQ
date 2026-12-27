@@ -1,7 +1,9 @@
 package middleware
 
 import (
+	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"strings"
@@ -14,6 +16,7 @@ import (
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/utils/response"
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
+	"gorm.io/gorm"
 )
 
 // clientAuthCacheTTL bounds how long a cached active-client check is trusted.
@@ -25,6 +28,8 @@ type ClientClaims struct {
 	Email    string  `gorm:"column:email" db:"email" json:"email"`
 	Status   string  `gorm:"column:status" db:"status" json:"status"`
 	Phone    *string `gorm:"column:phone" db:"phone" json:"phone,omitempty"`
+	// GoogleLinked is true once the player has signed in with Google.
+	GoogleLinked bool `gorm:"column:google_linked" db:"google_linked" json:"google_linked"`
 }
 
 // GetAuthenticatedClientID retrieves the authenticated client's ID from gin.Context
@@ -132,16 +137,15 @@ func ClientAuthMiddleware(c *gin.Context) {
 		return
 	}
 
-	var (
-		jtiVal string
-		expVal float64
-	)
-	if j, ok := claims["jti"].(string); ok && j != "" {
-		jtiVal = j
+	// Only access tokens have a jti. A refresh token must not open the API: it lasts much
+	// longer, and logout or a new password could not stop it.
+	jtiVal, _ := claims["jti"].(string)
+	if jtiVal == "" {
+		ClearClientAuthCookies(c)
+		response.Error(c, http.StatusUnauthorized, "Invalid token payload (not an access token)")
+		return
 	}
-	if e, ok := claims["exp"].(float64); ok {
-		expVal = e
-	}
+	expVal, _ := claims["exp"].(float64)
 
 	clientIDVal, ok := claims["client_id"]
 	if !ok || clientIDVal == nil {
@@ -169,7 +173,7 @@ func ClientAuthMiddleware(c *gin.Context) {
 	)
 	client.ID = clientID
 
-	if jtiVal != "" && config.RedisClient != nil {
+	if config.RedisClient != nil {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -194,7 +198,7 @@ func ClientAuthMiddleware(c *gin.Context) {
 			}
 			dbErr = config.DB.WithContext(ctx).
 				Table("clients").
-				Select("id, username, email, status, phone").
+				Select("id, username, email, status, phone, google_sub IS NOT NULL AS google_linked").
 				Where("id = ? AND status != ?", clientID, "deleted").
 				Limit(1).
 				Take(&client).Error
@@ -212,9 +216,24 @@ func ClientAuthMiddleware(c *gin.Context) {
 		return
 	}
 
+	if dbErr != nil && !errors.Is(dbErr, gorm.ErrRecordNotFound) {
+		// The database is slow or down: the token may be fine, so keep the session.
+		log.Printf("auth: client %d lookup failed: %v", clientID, dbErr)
+		response.Error(c, http.StatusServiceUnavailable, "Service temporarily unavailable")
+		return
+	}
 	if dbErr != nil {
 		ClearClientAuthCookies(c)
 		response.Error(c, http.StatusUnauthorized, "Invalid or inactive client")
+		return
+	}
+
+	// Once the account is linked to Google, sessions opened with its password end: that
+	// password may be from someone who signed up with the owner's email. Tokens from
+	// before the "google" claim existed stay valid until they expire.
+	if google, ok := claims["google"].(bool); ok && !google && client.GoogleLinked {
+		ClearClientAuthCookies(c)
+		response.Error(c, http.StatusUnauthorized, "This account now uses Google Sign-In. Please continue with Google")
 		return
 	}
 

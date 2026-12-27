@@ -7,12 +7,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/cache"
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/config"
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/models"
 )
 
-// SessionCacheTTL is the sliding inactivity TTL for cached game sessions in Redis (5 minutes).
-const SessionCacheTTL = 5 * time.Minute
+// SessionCacheTTL is how long a game is kept in Redis after it was last saved or read.
+const SessionCacheTTL = cache.SessionCacheTTL
 
 func cacheKey(sessionID string) string {
 	return fmt.Sprintf("quiz:session:cache:%s", sessionID)
@@ -67,7 +68,7 @@ type cachedSessionWrapper struct {
 	QuestionsState string             `json:"questions_state"`
 }
 
-// CacheSession stores the active game session in Redis (or in-memory fallback) with 5m sliding TTL.
+// CacheSession stores the active game session in Redis (or in-memory fallback) for SessionCacheTTL.
 func CacheSession(ctx context.Context, session *models.GameSession) error {
 	if session == nil || session.ID == "" {
 		return nil
@@ -151,7 +152,7 @@ func InvalidateCachedSession(ctx context.Context, sessionID string) error {
 	return config.RedisClient.Del(ctx, cacheKey(sessionID)).Err()
 }
 
-// SetClientActiveSession stores the active game pointer for a client with 5-minute TTL.
+// SetClientActiveSession stores the active game pointer for a client for SessionCacheTTL.
 func SetClientActiveSession(ctx context.Context, clientID int, sessionID, gameMode string) error {
 	info := &ActiveSessionInfo{SessionID: sessionID, GameMode: gameMode}
 	if config.RedisClient == nil {

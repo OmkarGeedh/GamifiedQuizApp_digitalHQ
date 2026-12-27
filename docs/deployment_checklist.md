@@ -87,8 +87,8 @@ flowchart TD
 
 ### Pillar 7: Scale-to-Zero & State Resilience
 - [ ] **Idle Scaling Behavior**: Platforms like AppSail scale to zero after 5 minutes of inactivity.
-- [ ] **Session Recovery**: If an instance recycles, active sessions stored in Redis or database are reloadable via `GetOrCreate` in `SessionManager`.
-- [ ] **Session Sweeper**: Background sweeper ([`services.StartSessionTTLSweeper`](../internal/services/session_sweeper.go)) marks abandoned sessions (>5m inactivity) without leaking memory.
+- [ ] **Session Recovery**: Running games are kept in Redis. Without Redis they are only in the instance's memory: a player who thinks for longer than those 5 minutes loses the game when the instance stops.
+- [ ] **Session Sweeper**: Without Redis, `services.StartSessionTTLSweeper` ([`game_service.go`](../internal/services/game_service.go)) frees the memory of games started more than 30 minutes ago.
 
 ---
 

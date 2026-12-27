@@ -5,8 +5,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/cache"
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/dto"
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/models"
+	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/repo"
 )
 
 func TestCalculatePoints_DeterministicForCorrectAnswers(t *testing.T) {
@@ -404,26 +406,26 @@ func TestCheckAndAbandonIfExpired(t *testing.T) {
 		}
 	})
 
-	t.Run("Returns false when session active within 5 minutes", func(t *testing.T) {
+	t.Run("Returns false for a slow game that is still within the limit", func(t *testing.T) {
 		session := &models.GameSession{
 			Status:    models.SessionStatusInProgress,
-			UpdatedAt: time.Now().Add(-2 * time.Minute),
+			UpdatedAt: time.Now().Add(-SessionInactivityTTL + 10*time.Second),
 		}
 		if CheckAndAbandonIfExpired(ctx, session) {
-			t.Fatal("expected false for recently active session (2 min ago)")
+			t.Fatal("expected false just before the limit")
 		}
 		if session.Status != models.SessionStatusInProgress {
 			t.Fatalf("expected status to remain in_progress, got %s", session.Status)
 		}
 	})
 
-	t.Run("Returns true and abandons session when inactive > 5 minutes", func(t *testing.T) {
+	t.Run("Returns true and abandons session after the limit", func(t *testing.T) {
 		session := &models.GameSession{
 			Status:    models.SessionStatusInProgress,
-			UpdatedAt: time.Now().Add(-5*time.Minute - 10*time.Second),
+			UpdatedAt: time.Now().Add(-SessionInactivityTTL - 10*time.Second),
 		}
 		if !CheckAndAbandonIfExpired(ctx, session) {
-			t.Fatal("expected true for session inactive > 5 minutes")
+			t.Fatal("expected true just after the limit")
 		}
 		if session.Status != models.SessionStatusAbandoned {
 			t.Fatalf("expected status to change to abandoned, got %s", session.Status)
@@ -436,15 +438,29 @@ func TestCheckAndAbandonIfExpired(t *testing.T) {
 	t.Run("Falls back to StartedAt when UpdatedAt is zero", func(t *testing.T) {
 		session := &models.GameSession{
 			Status:    models.SessionStatusInProgress,
-			StartedAt: time.Now().Add(-6 * time.Minute),
+			StartedAt: time.Now().Add(-SessionInactivityTTL - time.Minute),
 		}
 		if !CheckAndAbandonIfExpired(ctx, session) {
-			t.Fatal("expected true when StartedAt > 5 min ago")
+			t.Fatal("expected true when StartedAt is past the limit")
 		}
 		if session.Status != models.SessionStatusAbandoned {
 			t.Fatalf("expected status to change to abandoned, got %s", session.Status)
 		}
 	})
+}
+
+// MCQ has no timer, so 10 questions at up to 3 minutes each must fit. The answer locks are
+// all that stops a question from being counted twice, so they must last as long as a game.
+func TestSessionLimit_FitsASlowGameAndItsAnswerLocks(t *testing.T) {
+	if SessionInactivityTTL < 30*time.Minute {
+		t.Errorf("a game may last %v, want at least 30 minutes", SessionInactivityTTL)
+	}
+	if repo.SessionCacheTTL < SessionInactivityTTL {
+		t.Errorf("games are kept for %v, less than the %v a player has", repo.SessionCacheTTL, SessionInactivityTTL)
+	}
+	if cache.AnswerLockTTL < SessionInactivityTTL {
+		t.Errorf("answer locks last %v, less than a game (%v)", cache.AnswerLockTTL, SessionInactivityTTL)
+	}
 }
 
 func TestCalculateSortItOutPoints(t *testing.T) {

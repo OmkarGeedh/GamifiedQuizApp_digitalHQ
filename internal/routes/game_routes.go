@@ -27,7 +27,6 @@ func RegisterGameRoutes(router *gin.Engine) {
 		grp.POST("/sudden-death/question", handlers.SuddenDeathQuestionHandler)
 		grp.POST("/sudden-death/answer", handlers.SuddenDeathAnswerHandler)
 		grp.POST("/sudden-death/power-up", handlers.SuddenDeathPowerUpHandler)
-		grp.GET("/history", handlers.GetGameHistoryHandler)
 	}
 
 	// 1. REST API v1 routes (all authenticated)

@@ -60,7 +60,18 @@ func GetCachedQuestionCodes(ctx context.Context, topicID, gameMode string) ([]st
 	return members, true
 }
 
-// SetCachedQuestionCodes caches question codes in a Redis Set with 2-hour TTL.
+// smallPoolSize is the largest game. A pool below it gives short games, so it is
+// cached briefly: added questions must show up soon.
+const smallPoolSize = 25
+
+func questionCodesTTL(codes int) time.Duration {
+	if codes < smallPoolSize {
+		return 10 * time.Minute
+	}
+	return 2 * time.Hour
+}
+
+// SetCachedQuestionCodes caches question codes in a Redis Set for 2 hours (small pools: 10 minutes).
 func SetCachedQuestionCodes(ctx context.Context, topicID, gameMode string, codes []string) error {
 	if config.RedisClient == nil || len(codes) == 0 {
 		return nil
@@ -73,7 +84,7 @@ func SetCachedQuestionCodes(ctx context.Context, topicID, gameMode string, codes
 		interfaceCodes[i] = c
 	}
 	pipe.SAdd(ctx, key, interfaceCodes...)
-	pipe.Expire(ctx, key, 2*time.Hour)
+	pipe.Expire(ctx, key, questionCodesTTL(len(codes)))
 	_, err := pipe.Exec(ctx)
 	return err
 }

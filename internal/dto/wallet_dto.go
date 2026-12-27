@@ -108,7 +108,8 @@ type WalletTransactionDTO struct {
 // WalletHistoryResponseDTO wraps a paginated list of transactions.
 type WalletHistoryResponseDTO struct {
 	Transactions []WalletTransactionDTO `json:"transactions"`
-	Total        int64                  `json:"total"`
+	Total        *int64                 `json:"total,omitempty"` // only without a cursor
 	Limit        int                    `json:"limit"`
 	Offset       int                    `json:"offset"`
+	NextCursor   string                 `json:"next_cursor,omitempty"` // pass as ?cursor= for the next page; empty on the last one
 }

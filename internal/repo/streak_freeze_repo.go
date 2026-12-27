@@ -71,7 +71,7 @@ type FreezePurchase struct {
 func BuyStreakFreeze(ctx context.Context, clientID, price, max int) (*FreezePurchase, error) {
 	var out FreezePurchase
 
-	err := GetDB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := inTx(ctx, func(tx *gorm.DB) error {
 		// One statement decides and pays, so no lock is needed: the WHERE clause
 		// is the check, and concurrent buys cannot both pass it.
 		var rows []FreezePurchase

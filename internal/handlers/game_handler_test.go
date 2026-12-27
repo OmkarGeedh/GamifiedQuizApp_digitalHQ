@@ -452,34 +452,7 @@ func TestE2E_MCQ_REST_Workflow(t *testing.T) {
 		}
 	})
 
-	// 10. Fetch Game History
-	t.Run("Fetch player quiz history", func(t *testing.T) {
-		req, _ := http.NewRequest(http.MethodGet, "/api/v1/quiz/history?limit=10&offset=0", nil)
-		req.Header.Set("Authorization", "Bearer "+token)
-		w := httptest.NewRecorder()
-		r.ServeHTTP(w, req)
-
-		if w.Code != http.StatusOK {
-			t.Fatalf("Expected 200 OK, got %d: %s", w.Code, w.Body.String())
-		}
-
-		var resp struct {
-			Success bool `json:"success"`
-			Data    struct {
-				Total    int                  `json:"total"`
-				Sessions []models.GameSession `json:"sessions"`
-			} `json:"data"`
-		}
-		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
-			t.Fatalf("Failed to decode response: %v", err)
-		}
-
-		if resp.Data.Total == 0 || len(resp.Data.Sessions) == 0 {
-			t.Fatalf("Expected history sessions, got 0")
-		}
-	})
-
-	// 11. Abandon Session
+	// 10. Abandon Session
 	t.Run("Abandon active session", func(t *testing.T) {
 		// Create a new session to abandon
 		body, _ := json.Marshal(dto.CreateSessionRequestDTO{
@@ -701,6 +674,7 @@ func TestWebSocket_StructuredErrorOnMissingSession(t *testing.T) {
 	tokenObj := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
 		"client_id": 1,
 		"exp":       time.Now().Add(1 * time.Hour).Unix(),
+		"jti":       "missing-session-test",
 	})
 	token, _ := tokenObj.SignedString([]byte(secret))
 

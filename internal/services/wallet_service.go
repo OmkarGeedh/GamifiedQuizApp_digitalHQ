@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
+	"time"
 
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/dto"
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/models"
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/repo"
+	"github.com/google/uuid"
 )
 
 // DebitWallet deducts currency from the player's wallet with atomic validation.
@@ -110,8 +113,9 @@ func GetWalletBalance(ctx context.Context, clientID int) (*dto.WalletBalanceDTO,
 	}, http.StatusOK, nil
 }
 
-// GetWalletTransactions returns paginated audit records for a client.
-func GetWalletTransactions(ctx context.Context, clientID int, limit, offset int) (*dto.WalletHistoryResponseDTO, int, error) {
+// GetWalletTransactions returns a page of a player's transactions. With a cursor
+// (next_cursor of the previous page) the offset is ignored.
+func GetWalletTransactions(ctx context.Context, clientID int, limit, offset int, cursor string) (*dto.WalletHistoryResponseDTO, int, error) {
 	if limit <= 0 {
 		limit = 20
 	}
@@ -122,7 +126,23 @@ func GetWalletTransactions(ctx context.Context, clientID int, limit, offset int)
 		offset = 0
 	}
 
-	entries, total, err := repo.GetWalletLedgerHistory(ctx, clientID, limit, offset)
+	var (
+		entries []models.WalletLedger
+		total   *int64
+		err     error
+	)
+	if cursor != "" {
+		at, id, cErr := parseLedgerCursor(cursor)
+		if cErr != nil {
+			return nil, http.StatusBadRequest, cErr
+		}
+		offset = 0
+		entries, err = repo.GetWalletLedgerBefore(ctx, clientID, limit, at, id)
+	} else {
+		var n int64
+		entries, n, err = repo.GetWalletLedgerHistory(ctx, clientID, limit, offset)
+		total = &n
+	}
 	if err != nil {
 		return nil, http.StatusInternalServerError, fmt.Errorf("failed to fetch transactions: %w", err)
 	}
@@ -146,5 +166,24 @@ func GetWalletTransactions(ctx context.Context, clientID int, limit, offset int)
 		Total:        total,
 		Limit:        limit,
 		Offset:       offset,
+		NextCursor:   nextLedgerCursor(entries, limit),
 	}, http.StatusOK, nil
+}
+
+// nextLedgerCursor points after the last entry, or is empty when the page is not full.
+func nextLedgerCursor(entries []models.WalletLedger, limit int) string {
+	if len(entries) < limit {
+		return ""
+	}
+	last := entries[len(entries)-1]
+	return fmt.Sprintf("%d_%s", last.CreatedAt.UnixMicro(), last.ID)
+}
+
+func parseLedgerCursor(cursor string) (time.Time, string, error) {
+	micros, id, ok := strings.Cut(cursor, "_")
+	at, err := strconv.ParseInt(micros, 10, 64)
+	if !ok || err != nil || uuid.Validate(id) != nil {
+		return time.Time{}, "", errors.New("invalid cursor")
+	}
+	return time.UnixMicro(at).UTC(), id, nil
 }

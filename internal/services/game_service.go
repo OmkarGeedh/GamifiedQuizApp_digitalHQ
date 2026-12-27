@@ -42,10 +42,14 @@ const (
 	SuddenDeathFullRunBonusCoins = 10
 )
 
-// SessionInactivityTTL is the maximum allowed duration of inactivity (5 minutes) before a quiz session is abandoned.
-const SessionInactivityTTL = 5 * time.Minute
+// SessionInactivityTTL is how long a player has to finish a game. It counts from the start
+// of the game: saving answers does not extend it, or a game could outlive its answer locks.
+const SessionInactivityTTL = repo.SessionCacheTTL
 
-// CheckAndAbandonIfExpired inspects if an active session has been inactive for longer than SessionInactivityTTL.
+// ErrSessionExpired is the answer to every request for a game that took too long.
+var ErrSessionExpired = fmt.Errorf("quiz session expired after %d minutes and has been abandoned", int(SessionInactivityTTL.Minutes()))
+
+// CheckAndAbandonIfExpired inspects if an active session was started longer than SessionInactivityTTL ago.
 // If expired, it transitions the status to "abandoned", sets EndedAt, persists the change, removes any Redis key,
 // and returns true.
 func CheckAndAbandonIfExpired(ctx context.Context, session *models.GameSession) bool {
@@ -81,7 +85,7 @@ func CheckAndAbandonIfExpired(ctx context.Context, session *models.GameSession) 
 	return false
 }
 
-// RefreshSessionTTL sets or refreshes the 5-minute inactivity TTL in Redis.
+// RefreshSessionTTL marks the session as active in Redis for SessionInactivityTTL.
 func RefreshSessionTTL(ctx context.Context, sessionID string) {
 	if config.RedisClient != nil && sessionID != "" {
 		_ = config.RedisClient.Set(ctx, fmt.Sprintf("quiz:session:%s", sessionID), "active", SessionInactivityTTL).Err()
@@ -122,6 +126,15 @@ func StartSessionTTLSweeper(ctx context.Context, interval time.Duration) {
 
 // --- Session Management ---
 
+// checkRequestedQuestion rejects a question_codes entry from another subject or
+// chapter: topic-pack access and the leaderboard both go by the requested topic.
+func checkRequestedQuestion(req *dto.CreateSessionRequestDTO, code, subject string, chapterNo int) error {
+	if subject != req.TopicID || (req.ChapterNo > 0 && chapterNo != req.ChapterNo) {
+		return fmt.Errorf("question %s does not belong to the selected topic", code)
+	}
+	return nil
+}
+
 // CreateSession initializes a new quiz session, picks random questions from the DB,
 // and returns the session ID + sanitized questions (no correct answers exposed).
 func CreateSession(ctx context.Context, clientID int, req *dto.CreateSessionRequestDTO) (*dto.SessionCreatedResponseDTO, int, error) {
@@ -135,7 +148,7 @@ func CreateSession(ctx context.Context, clientID int, req *dto.CreateSessionRequ
 	existing, err := repo.GetActiveSessionByClientID(ctx, clientID)
 	if err == nil && existing != nil {
 		if CheckAndAbandonIfExpired(ctx, existing) {
-			// Previous session was inactive for > 5 min and has been auto-abandoned.
+			// Previous session ran out of time and has been auto-abandoned.
 			// Client can now start a fresh session smoothly.
 		} else if req.AbandonStale {
 			now := time.Now().UTC()
@@ -178,6 +191,11 @@ func CreateSession(ctx context.Context, clientID int, req *dto.CreateSessionRequ
 			if len(questions) != len(req.QuestionCodes) {
 				return nil, http.StatusBadRequest, errors.New("all requested question_codes must exist")
 			}
+			for _, q := range questions {
+				if err := checkRequestedQuestion(req, q.QuestionCode, q.TopicID, q.ChapterNo); err != nil {
+					return nil, http.StatusBadRequest, err
+				}
+			}
 			if pairType == "" && len(questions) > 0 {
 				pairType = questions[0].PairType
 			}
@@ -187,6 +205,14 @@ func CreateSession(ctx context.Context, clientID int, req *dto.CreateSessionRequ
 			}
 			var err error
 			questions, err = repo.GetSortItOutQuestions(ctx, req.TopicID, req.ChapterNo, pairType, req.QuestionCount)
+			if err == nil && len(questions) == 0 && req.PairType == "" {
+				// The set picked above came from an outdated pool, reloaded by now: pick again.
+				var sets []string
+				if sets, err = repo.GetDistinctPairTypes(ctx, req.TopicID, req.ChapterNo); err == nil && len(sets) > 0 {
+					pairType = sets[rand.IntN(len(sets))]
+					questions, err = repo.GetSortItOutQuestions(ctx, req.TopicID, req.ChapterNo, pairType, req.QuestionCount)
+				}
+			}
 			if err != nil {
 				return nil, http.StatusInternalServerError, fmt.Errorf("failed to fetch questions: %w", err)
 			}
@@ -287,6 +313,11 @@ func CreateSession(ctx context.Context, clientID int, req *dto.CreateSessionRequ
 			if len(pairs) != len(req.QuestionCodes) {
 				return nil, http.StatusBadRequest, errors.New("all requested question_codes must exist")
 			}
+			for _, p := range pairs {
+				if err := checkRequestedQuestion(req, p.ID, p.TopicID, p.ChapterNo); err != nil {
+					return nil, http.StatusBadRequest, err
+				}
+			}
 		} else {
 			pairs, err = repo.GetMatchPairs(ctx, req.TopicID, req.ChapterNo)
 			if err != nil {
@@ -382,18 +413,6 @@ func CreateSession(ctx context.Context, clientID int, req *dto.CreateSessionRequ
 		targetType = models.GameModeSuddenDeath
 	}
 
-	// Validate topic has enough questions
-	count, err := repo.CountQuestionsByTopicAndMode(ctx, req.TopicID, req.ChapterNo, targetType)
-	if err != nil {
-		return nil, http.StatusInternalServerError, fmt.Errorf("failed to check question count: %w", err)
-	}
-	if count == 0 {
-		return nil, http.StatusNotFound, errors.New("no questions available for the selected topic")
-	}
-	if int(count) < req.QuestionCount {
-		req.QuestionCount = int(count)
-	}
-
 	// Fetch questions: use specific requested codes if provided, otherwise random selection
 	var questions []models.Question
 	if len(req.QuestionCodes) > 0 {
@@ -412,12 +431,20 @@ func CreateSession(ctx context.Context, clientID int, req *dto.CreateSessionRequ
 				}
 			}
 		}
+		for _, q := range questions {
+			if err := checkRequestedQuestion(req, q.QuestionCode, q.TopicID, q.ChapterNo); err != nil {
+				return nil, http.StatusBadRequest, err
+			}
+		}
 	}
 	if len(questions) == 0 {
 		var err error
 		questions, err = repo.GetQuestionsByTopicAndMode(ctx, req.TopicID, req.ChapterNo, targetType, req.QuestionCount)
 		if err != nil {
 			return nil, http.StatusInternalServerError, fmt.Errorf("failed to fetch questions: %w", err)
+		}
+		if len(questions) == 0 {
+			return nil, http.StatusNotFound, errors.New("no questions available for the selected topic")
 		}
 		// Shuffle the order of randomly selected questions
 		rand.Shuffle(len(questions), func(i, j int) {
@@ -519,9 +546,8 @@ func EvaluateAnswer(ctx context.Context, clientID int, req *dto.SubmitAnswerRequ
 	if session.Status != models.SessionStatusInProgress {
 		return nil, http.StatusConflict, errors.New("session is not active")
 	}
-	// Check if session has expired due to 5 minutes of inactivity
 	if CheckAndAbandonIfExpired(ctx, session) {
-		return nil, http.StatusConflict, errors.New("quiz session expired due to 5 minutes of inactivity and has been abandoned")
+		return nil, http.StatusConflict, ErrSessionExpired
 	}
 
 	result, historyRecord, status, err := applyAnswer(ctx, clientID, session, dto.SessionAnswerDTO{
@@ -536,18 +562,13 @@ func EvaluateAnswer(ctx context.Context, clientID int, req *dto.SubmitAnswerRequ
 
 	// 7. Persist updated session state in Redis RAM (< 0.2ms)
 	if err := repo.UpdateSession(ctx, session); err != nil {
+		cache.ReleaseAnswerLock(ctx, session.ID, req.Question)
 		return nil, http.StatusInternalServerError, fmt.Errorf("failed to update session state: %w", err)
 	}
 
 	// 8. Decouple PostgreSQL history insert to detached background worker
 	// Eliminates 15ms-30ms disk WAL latency from client hot path
-	go func(rec *models.UserQuestionHistory) {
-		bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := repo.RecordAnswer(bgCtx, rec); err != nil {
-			log.Printf("[rest] async persist answer failed for %s: %v", rec.QuestionCode, err)
-		}
-	}(historyRecord)
+	repo.RecordAnswerAsync(historyRecord)
 
 	go RefreshSessionTTL(context.Background(), session.ID)
 
@@ -581,6 +602,7 @@ func applyAnswer(ctx context.Context, clientID int, session *models.GameSession,
 		var err error
 		fallbackQ, err = repo.GetQuestionByCode(ctx, ans.Question)
 		if err != nil {
+			cache.ReleaseAnswerLock(ctx, session.ID, ans.Question)
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return nil, nil, http.StatusNotFound, errors.New("question not found")
 			}
@@ -662,9 +684,8 @@ func ApplyFiftyFifty(ctx context.Context, clientID int, req *dto.FiftyFiftyReque
 		return nil, http.StatusBadRequest, errors.New("fifty_fifty is only available in MCQ games")
 	}
 
-	// Check if session has expired due to 5 minutes of inactivity
 	if CheckAndAbandonIfExpired(ctx, session) {
-		return nil, http.StatusConflict, errors.New("quiz session expired due to 5 minutes of inactivity and has been abandoned")
+		return nil, http.StatusConflict, ErrSessionExpired
 	}
 
 	RefreshSessionTTL(ctx, session.ID)
@@ -745,9 +766,8 @@ func CompleteSession(ctx context.Context, clientID int, req *dto.CompleteSession
 		return nil, http.StatusConflict, errors.New("session is already completed or abandoned")
 	}
 
-	// Check if session has expired due to 5 minutes of inactivity
 	if CheckAndAbandonIfExpired(ctx, session) {
-		return nil, http.StatusConflict, errors.New("quiz session expired due to 5 minutes of inactivity and has been abandoned")
+		return nil, http.StatusConflict, ErrSessionExpired
 	}
 
 	// Grade answers sent with complete (client graded locally during play). History is
@@ -755,15 +775,29 @@ func CompleteSession(ctx context.Context, clientID int, req *dto.CompleteSession
 	var historyDone chan struct{}
 	if len(req.Answers) > 0 {
 		history := make([]*models.UserQuestionHistory, 0, len(req.Answers))
+		unlock := func() {
+			for _, rec := range history {
+				cache.ReleaseAnswerLock(ctx, session.ID, rec.QuestionCode)
+			}
+		}
 		for _, ans := range req.Answers {
 			_, rec, status, err := applyAnswer(ctx, clientID, session, ans)
 			if status == http.StatusConflict {
-				continue // already answered through /quiz/answers/evaluate
+				continue // already answered (evaluate, or an earlier try of this request)
 			}
 			if err != nil {
+				unlock()
 				return nil, status, err
 			}
 			history = append(history, rec)
+		}
+		// Save the graded session before the database work: if that fails, the retry
+		// skips these answers as already given and must find their score here.
+		if len(history) > 0 {
+			if err := repo.UpdateSession(ctx, session); err != nil {
+				unlock()
+				return nil, http.StatusInternalServerError, fmt.Errorf("failed to update session state: %w", err)
+			}
 		}
 		historyDone = make(chan struct{})
 		go func() {
@@ -902,7 +936,7 @@ func CompleteSortItOutSession(ctx context.Context, clientID int, req *dto.Comple
 		return nil, http.StatusConflict, errors.New("session is already completed or abandoned")
 	}
 	if CheckAndAbandonIfExpired(ctx, session) {
-		return nil, http.StatusConflict, errors.New("quiz session expired due to 5 minutes of inactivity and has been abandoned")
+		return nil, http.StatusConflict, ErrSessionExpired
 	}
 
 	sessionQuestions, err := session.GetQuestions()
@@ -1134,7 +1168,7 @@ func CompleteMatchTheFollowingSession(ctx context.Context, clientID int, req *dt
 		return nil, http.StatusConflict, errors.New("session is already completed or abandoned")
 	}
 	if CheckAndAbandonIfExpired(ctx, session) {
-		return nil, http.StatusConflict, errors.New("quiz session expired due to 5 minutes of inactivity and has been abandoned")
+		return nil, http.StatusConflict, ErrSessionExpired
 	}
 
 	sessionQuestions, err := session.GetQuestions()

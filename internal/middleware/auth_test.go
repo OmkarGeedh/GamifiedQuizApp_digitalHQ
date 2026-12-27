@@ -58,6 +58,7 @@ func TestClientAuthMiddleware_AlternativeHeadersAndParams(t *testing.T) {
 			"client_id": 101,
 			"email":     "player@example.com",
 			"exp":       time.Now().Add(1 * time.Hour).Unix(),
+			"jti":       "middleware-test",
 		})
 		s, _ := token.SignedString([]byte(secret))
 		return s

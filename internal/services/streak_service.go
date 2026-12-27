@@ -11,6 +11,7 @@ import (
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/dto"
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/models"
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/repo"
+	"golang.org/x/sync/errgroup"
 )
 
 // StreakMilestone is a reward for reaching a streak length.
@@ -136,20 +137,41 @@ func GetStreakStatus(ctx context.Context, clientID int) (*dto.StreakStatusDTO, i
 	for i, m := range StreakMilestones {
 		refs[i] = streakMilestoneRef(m.Days, start)
 	}
-	claimed, err := repo.ClaimedStreakMilestones(ctx, clientID, refs)
-	if err != nil {
-		return nil, http.StatusInternalServerError, fmt.Errorf("failed to fetch claimed streak rewards: %w", err)
+	var (
+		claimed    map[string]bool
+		freezes    int
+		freezeErr  error
+		maxFreezes int
+	)
+	g, gCtx := errgroup.WithContext(ctx)
+	g.Go(func() (err error) {
+		if claimed, err = repo.ClaimedStreakMilestones(gCtx, clientID, refs); err != nil {
+			return fmt.Errorf("failed to fetch claimed streak rewards: %w", err)
+		}
+		return nil
+	})
+	// A freeze problem only switches freezes off, so it must not cancel the group.
+	g.Go(func() error {
+		freezes, freezeErr = repo.GetStreakFreezes(gCtx, clientID)
+		return nil
+	})
+	g.Go(func() error {
+		maxFreezes = maxStreakFreezesFor(gCtx, clientID)
+		return nil
+	})
+	if err := g.Wait(); err != nil {
+		return nil, http.StatusInternalServerError, err
 	}
 
 	status := buildStreakStatus(StreakMilestones, profile.CurrentStreak, profile.HighestStreak, start, dayEnd, claimed)
 
 	// Freezes: if the database has no freeze column yet, leave them switched off.
-	if freezes, err := repo.GetStreakFreezes(ctx, clientID); err != nil {
-		log.Printf("streak freezes unavailable for client %d: %v", clientID, err)
+	if freezeErr != nil {
+		log.Printf("streak freezes unavailable for client %d: %v", clientID, freezeErr)
 	} else {
 		status.FreezesEnabled = true
 		status.Freezes = freezes
-		status.MaxFreezes = maxStreakFreezesFor(ctx, clientID)
+		status.MaxFreezes = maxFreezes
 		status.FreezePriceGems = StreakFreezePriceGems
 	}
 	return &status, http.StatusOK, nil

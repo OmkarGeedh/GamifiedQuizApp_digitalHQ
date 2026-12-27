@@ -1,8 +1,6 @@
 package routes
 
 import (
-	"time"
-
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/handlers"
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/middleware"
 	"github.com/gin-gonic/gin"
@@ -20,12 +18,6 @@ func RegisterAuthRoutes(router *gin.Engine) {
 			authGrp.POST("/google", handlers.GoogleLoginHandler)
 			authGrp.POST("/refresh", handlers.ClientRefreshTokenHandler)
 			authGrp.POST("/logout", middleware.ClientAuthMiddleware, handlers.LogoutClientHandler)
-
-			// Password recovery (rate limited)
-			forgotRateLimit := middleware.RateLimitWithLimit("forgot-pwd", 5, 10*time.Minute)
-			authGrp.POST("/forgot-password", forgotRateLimit, handlers.ForgotPasswordRequestHandler)
-			authGrp.POST("/forgot-password/verify", handlers.ForgotPasswordVerifyTokenHandler)
-			authGrp.POST("/forgot-password/reset", handlers.ResetPasswordVerifyHandler)
 		}
 
 		// 2. Dedicated Signup Flow Routes (/auth/signup/send-code, /resend-code, /verify)

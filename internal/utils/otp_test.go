@@ -25,6 +25,25 @@ func TestGenerateOtp(t *testing.T) {
 	}
 }
 
+// A code that can be predicted protects nothing.
+func TestGenerateOtp_IsRandom(t *testing.T) {
+	const codes = 200
+	seen := make(map[string]bool, codes)
+	for range codes {
+		otp, err := GenerateOtp(6)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(otp) != 6 { // small numbers need leading zeros
+			t.Errorf("code %q does not have 6 digits", otp)
+		}
+		seen[otp] = true
+	}
+	if len(seen) < codes-5 { // out of a million, 200 random codes hardly ever repeat
+		t.Errorf("%d codes had only %d different values", codes, len(seen))
+	}
+}
+
 func TestGenerateToken64(t *testing.T) {
 	token, err := GenerateToken64()
 	if err != nil {

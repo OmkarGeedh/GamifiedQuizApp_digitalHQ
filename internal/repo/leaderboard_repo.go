@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/cache"
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/dto"
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/models"
 	"gorm.io/gorm"
@@ -83,6 +84,7 @@ func RecordLeaderboardResult(ctx context.Context, result *models.LeaderboardGame
 
 // dbLeaderboardRow represents the raw SQL query scan target.
 type dbLeaderboardRow struct {
+	TotalCount     int64      `gorm:"column:total_count"`
 	Rank           int        `gorm:"column:rank"`
 	ClientID       int        `gorm:"column:client_id"`
 	UserID         string     `gorm:"column:user_id"`
@@ -105,80 +107,175 @@ type LeaderboardBot struct {
 	LatestActivity time.Time `json:"latest_activity"`
 }
 
+// leaderboardTTL is how old the shared board may be. The caller's own score is
+// always read live.
+const leaderboardTTL = 30 * time.Second
+
+// leaderboardPage is one page of the board, the same for every player.
+type leaderboardPage struct {
+	Rows  []dbLeaderboardRow
+	Total int64
+}
+
+// scoreCount is how many real players have exactly Score points.
+type scoreCount struct {
+	Score int
+	N     int
+}
+
 // GetLeaderboard retrieves a ranked, filtered, paginated leaderboard of the active
-// clients and the given bots.
+// clients and the given bots. The page and the score counts are shared by all
+// players for leaderboardTTL, because ranking reads every player.
 func GetLeaderboard(ctx context.Context, filter *dto.LeaderboardFilterDTO, currentClientID int, bots []LeaderboardBot) (*dto.LeaderboardResponseDTO, error) {
 	db := GetDB()
 	if db == nil {
 		return getLeaderboardInMemory(filter, currentClientID, bots)
 	}
-	return getLeaderboardFromDB(ctx, db, filter, currentClientID, bots)
+
+	key := fmt.Sprintf("%s:bots%d:%d:%d", leaderboardKey(filter), len(bots), filter.Page, filter.PageSize)
+	page, err := cache.Snapshot(ctx, key, leaderboardTTL, func(ctx context.Context) (leaderboardPage, error) {
+		return loadLeaderboardPage(ctx, db, filter, bots)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch leaderboard page: %w", err)
+	}
+
+	items := make([]dto.LeaderboardItemDTO, len(page.Rows))
+	var currentUserRank *int
+	for i, r := range page.Rows {
+		isCurrent := currentClientID > 0 && r.ClientID == currentClientID
+		if isCurrent {
+			rank := r.Rank
+			currentUserRank = &rank
+		}
+		items[i] = dto.LeaderboardItemDTO{
+			Rank:          r.Rank,
+			UserID:        r.UserID,
+			DisplayName:   r.DisplayName,
+			AvatarID:      r.AvatarID,
+			AvatarURL:     r.AvatarURL,
+			Score:         r.Score,
+			IsCurrentUser: isCurrent,
+		}
+	}
+
+	if currentUserRank == nil && currentClientID > 0 {
+		score, rank, err := standing(ctx, db, filter, currentClientID)
+		if err != nil {
+			return nil, fmt.Errorf("failed to rank player: %w", err)
+		}
+		for _, b := range bots {
+			if b.Score > score {
+				rank++
+			}
+		}
+		currentUserRank = &rank
+	}
+
+	return &dto.LeaderboardResponseDTO{
+		Items:           items,
+		Page:            filter.Page,
+		PageSize:        filter.PageSize,
+		TotalCount:      page.Total,
+		HasMore:         int64(filter.Page*filter.PageSize) < page.Total,
+		CurrentUserRank: currentUserRank,
+	}, nil
 }
 
-// getLeaderboardFromDB executes an authoritative, indexed CTE query in PostgreSQL.
-func getLeaderboardFromDB(ctx context.Context, db *gorm.DB, filter *dto.LeaderboardFilterDTO, currentClientID int, bots []LeaderboardBot) (*dto.LeaderboardResponseDTO, error) {
-	// 1. Build parameterized filter conditions
-	var whereConditions []string
-	var args []interface{}
-
-	now := time.Now().UTC()
-	startTime, endTime := filter.CalculateTimeBounds(now)
-	if startTime != nil {
-		whereConditions = append(whereConditions, "completed_at >= ?")
-		args = append(args, *startTime)
+// WeeklyStanding returns the player's points in the last 7 days and their rank
+// among real players (bots are not counted).
+func WeeklyStanding(ctx context.Context, clientID int) (score, rank int, err error) {
+	db := GetDB()
+	if db == nil {
+		return 0, 1, nil
 	}
-	if endTime != nil {
-		whereConditions = append(whereConditions, "completed_at < ?")
-		args = append(args, *endTime)
+	return standing(ctx, db, &dto.LeaderboardFilterDTO{TimeRange: dto.TimeRangeWeekly}, clientID)
+}
+
+// standing returns a player's live score and 1 + the number of real players with
+// more points, so players with equal points share a rank.
+func standing(ctx context.Context, db *gorm.DB, filter *dto.LeaderboardFilterDTO, clientID int) (score, rank int, err error) {
+	where, args := leaderboardWhere(filter)
+	own := "WHERE client_id = ?"
+	if where != "" {
+		own = where + " AND client_id = ?"
+	}
+	if err := db.WithContext(ctx).Raw(`SELECT COALESCE(SUM(final_score), 0) FROM leaderboard_game_results `+own,
+		append(args, clientID)...).Scan(&score).Error; err != nil {
+		return 0, 0, err
+	}
+
+	counts, err := cache.Snapshot(ctx, leaderboardKey(filter)+":scores", leaderboardTTL, func(ctx context.Context) ([]scoreCount, error) {
+		where, args := leaderboardWhere(filter)
+		var rows []scoreCount
+		err := db.WithContext(ctx).Raw(`
+SELECT s.score, COUNT(*) AS n
+FROM (SELECT client_id, SUM(final_score) AS score FROM leaderboard_game_results `+where+` GROUP BY client_id) s
+JOIN clients c ON c.id = s.client_id AND c.status = 'active'
+GROUP BY s.score`, args...).Scan(&rows).Error
+		return rows, err
+	})
+	if err != nil {
+		return 0, 0, err
+	}
+	rank = 1
+	for _, c := range counts {
+		if c.Score > score {
+			rank += c.N
+		}
+	}
+	return score, rank, nil
+}
+
+func leaderboardKey(f *dto.LeaderboardFilterDTO) string {
+	return fmt.Sprintf("quiz:leaderboard:%s:%s:%s", f.TimeRange, f.GameMode, f.SubjectID)
+}
+
+// leaderboardWhere turns the filter into a WHERE clause on leaderboard_game_results.
+func leaderboardWhere(filter *dto.LeaderboardFilterDTO) (string, []any) {
+	var conditions []string
+	var args []any
+	start, end := filter.CalculateTimeBounds(time.Now().UTC())
+	if start != nil {
+		conditions, args = append(conditions, "completed_at >= ?"), append(args, *start)
+	}
+	if end != nil {
+		conditions, args = append(conditions, "completed_at < ?"), append(args, *end)
 	}
 	if filter.GameMode != "" {
-		whereConditions = append(whereConditions, "game_mode = ?")
-		args = append(args, filter.GameMode)
+		conditions, args = append(conditions, "game_mode = ?"), append(args, filter.GameMode)
 	}
 	if filter.SubjectID != "" {
-		whereConditions = append(whereConditions, "topic_id = ?")
-		args = append(args, filter.SubjectID)
+		conditions, args = append(conditions, "topic_id = ?"), append(args, filter.SubjectID)
 	}
-
-	subqueryWhere := ""
-	if len(whereConditions) > 0 {
-		subqueryWhere = "WHERE " + strings.Join(whereConditions, " AND ")
+	if len(conditions) == 0 {
+		return "", nil
 	}
+	return "WHERE " + strings.Join(conditions, " AND "), args
+}
 
-	// The bots are one JSON array parameter, after the filter's parameters.
+// loadLeaderboardPage ranks every active player and the bots in PostgreSQL. Ties:
+// real players before bots, then latest activity, display name and client id.
+func loadLeaderboardPage(ctx context.Context, db *gorm.DB, filter *dto.LeaderboardFilterDTO, bots []LeaderboardBot) (leaderboardPage, error) {
+	where, args := leaderboardWhere(filter)
 	if bots == nil {
 		bots = []LeaderboardBot{} // "[]": jsonb_to_recordset rejects "null"
 	}
 	botsJSON, err := json.Marshal(bots)
 	if err != nil {
-		return nil, fmt.Errorf("failed to encode leaderboard bots: %w", err)
+		return leaderboardPage{}, fmt.Errorf("failed to encode leaderboard bots: %w", err)
 	}
-	args = append(args, string(botsJSON))
-
-	// 2. Count total eligible active users
-	var totalCount int64
-	err = db.WithContext(ctx).
-		Table("clients").
-		Where("status = ?", "active").
-		Count(&totalCount).Error
-	if err != nil {
-		return nil, fmt.Errorf("failed to count eligible users: %w", err)
-	}
-	totalCount += int64(len(bots))
-
 	offset := (filter.Page - 1) * filter.PageSize
+	args = append(args, string(botsJSON), offset, offset+filter.PageSize)
 
-	// 3. CTE query with deterministic tie-breaking:
-	// Order by score DESC, real players before bots, latest_activity DESC NULLS LAST,
-	// display_name ASC, client_id ASC
-	cteQuery := `
+	query := `
 WITH user_scores AS (
     SELECT 
         client_id,
         SUM(final_score) AS score,
         MAX(completed_at) AS latest_activity
     FROM leaderboard_game_results
-    ` + subqueryWhere + `
+    ` + where + `
     GROUP BY client_id
 ),
 players AS (
@@ -211,79 +308,27 @@ ranked_leaderboard AS (
                 latest_activity DESC NULLS LAST,
                 display_name ASC,
                 client_id ASC
-        ) AS rank
+        ) AS rank,
+        COUNT(*) OVER () AS total_count
     FROM players
 )
-`
-
-	// 4. Fetch page rows
-	pageQuery := cteQuery + `
-SELECT 
-    rank,
-    client_id,
-    user_id,
-    display_name,
-    avatar_id,
-    avatar_url,
-    score,
-    latest_activity
+SELECT rank, client_id, user_id, display_name, avatar_id, avatar_url, score, latest_activity, total_count
 FROM ranked_leaderboard
+WHERE rank > ? AND rank <= ?
 ORDER BY rank ASC
-LIMIT ? OFFSET ?
 `
-	pageArgs := append([]interface{}{}, args...)
-	pageArgs = append(pageArgs, filter.PageSize, offset)
-
-	var rows []dbLeaderboardRow
-	if err := db.Session(&gorm.Session{PrepareStmt: false}).WithContext(ctx).Raw(pageQuery, pageArgs...).Scan(&rows).Error; err != nil {
-		return nil, fmt.Errorf("failed to fetch leaderboard page: %w", err)
+	var page leaderboardPage
+	if err := db.WithContext(ctx).Raw(query, args...).Scan(&page.Rows).Error; err != nil {
+		return leaderboardPage{}, err
 	}
-
-	items := make([]dto.LeaderboardItemDTO, len(rows))
-	var currentUserRank *int
-
-	for i, r := range rows {
-		isCurrent := currentClientID > 0 && r.ClientID == currentClientID
-		if isCurrent {
-			currentRank := r.Rank
-			currentUserRank = &currentRank
-		}
-		items[i] = dto.LeaderboardItemDTO{
-			Rank:          r.Rank,
-			UserID:        r.UserID,
-			DisplayName:   r.DisplayName,
-			AvatarID:      r.AvatarID,
-			AvatarURL:     r.AvatarURL,
-			Score:         r.Score,
-			IsCurrentUser: isCurrent,
-		}
+	if len(page.Rows) > 0 {
+		page.Total = page.Rows[0].TotalCount
+		return page, nil
 	}
-
-	// 5. If current user is not on this page and has a valid ID, calculate their rank across the full dataset
-	if currentUserRank == nil && currentClientID > 0 {
-		rankQuery := cteQuery + `
-SELECT rank FROM ranked_leaderboard WHERE client_id = ?
-`
-		rankArgs := append([]interface{}{}, args...)
-		rankArgs = append(rankArgs, currentClientID)
-
-		var userRank int
-		err := db.Session(&gorm.Session{PrepareStmt: false}).WithContext(ctx).Raw(rankQuery, rankArgs...).Scan(&userRank).Error
-		if err == nil && userRank > 0 {
-			currentUserRank = &userRank
-		}
-	}
-
-	hasMore := int64(filter.Page*filter.PageSize) < totalCount
-
-	return &dto.LeaderboardResponseDTO{
-		Items:           items,
-		Page:            filter.Page,
-		PageSize:        filter.PageSize,
-		TotalCount:      totalCount,
-		HasMore:         hasMore,
-		CurrentUserRank: currentUserRank,
-	}, nil
+	// Past the last page: no row carries the total.
+	err = db.WithContext(ctx).Table("clients").Where("status = ?", "active").Count(&page.Total).Error
+	page.Total += int64(len(bots))
+	return page, err
 }
 
 // getLeaderboardInMemory implements the exact same ranking, tie-breaking, filtering,

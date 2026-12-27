@@ -28,12 +28,16 @@ func TestAbandonInactiveSessions_FreesOldMemory(t *testing.T) {
 		}
 	}
 	start("sweep-old", 9001)
-	start("sweep-live", 9002)
+	start("sweep-live", 9002) // a slow game: saved at its start and not since
 	defer InvalidateCachedSession(ctx, "sweep-live")
 	defer ClearClientActiveSession(ctx, 9002)
 
-	entry, _ := memSessionStore.Load("sweep-old")
-	memSessionStore.Store("sweep-old", &memSession{session: entry.(*memSession).session, savedAt: time.Now().Add(-7 * ttl)})
+	savedAgo := func(id string, ago time.Duration) {
+		entry, _ := memSessionStore.Load(id)
+		memSessionStore.Store(id, &memSession{session: entry.(*memSession).session, savedAt: time.Now().Add(-ago)})
+	}
+	savedAgo("sweep-old", ttl+time.Minute)
+	savedAgo("sweep-live", ttl-time.Minute)
 
 	if n, err := AbandonInactiveSessions(ctx, ttl); err != nil || n != 1 {
 		t.Fatalf("freed %d sessions (err %v), want 1", n, err)

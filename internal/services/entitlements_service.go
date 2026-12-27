@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/cache"
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/dto"
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/models"
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/repo"
@@ -69,31 +70,47 @@ func InvalidateTopicPackCache() {
 
 func loadTopicPacks(ctx context.Context) (*topicPackIndex, error) {
 	topicPackMu.Lock()
-	defer topicPackMu.Unlock()
-	if topicPackCache != nil && time.Since(topicPackLoaded) < topicPackCacheTTL {
-		return topicPackCache, nil
+	cached, fresh := topicPackCache, time.Since(topicPackLoaded) < topicPackCacheTTL
+	topicPackMu.Unlock()
+	if cached != nil && fresh {
+		return cached, nil
 	}
-	rows, err := repo.ListTopicPackSubjects(ctx)
+	// One query at a time, and never while holding the mutex: a slow database
+	// must not stop every other game start on this instance.
+	v, err, _ := cache.RequestGroup.Do("topic_packs", func() (any, error) {
+		// With an old copy to fall back on, give up quickly. Without one, every
+		// game start would fail, so give a slow database time to answer.
+		limit := 8 * time.Second
+		if cached != nil {
+			limit = 2 * time.Second
+		}
+		qctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), limit)
+		defer cancel()
+		idx := &topicPackIndex{subjectPacks: map[string][]string{}, packSubjects: map[string][]string{}}
+		loaded := time.Now()
+		rows, err := repo.ListTopicPackSubjects(qctx)
+		switch {
+		case err == nil:
+			for _, r := range rows {
+				idx.subjectPacks[r.Subject] = append(idx.subjectPacks[r.Subject], r.ProductID)
+				idx.packSubjects[r.ProductID] = append(idx.packSubjects[r.ProductID], r.Subject)
+			}
+		case cached != nil: // stale beats failing a game start; retry in 15s
+			idx, loaded = cached, loaded.Add(15*time.Second-topicPackCacheTTL)
+		case isMissingTableErr(err): // migration 000010 not applied: nothing is locked
+			loaded = loaded.Add(time.Minute - topicPackCacheTTL)
+		default:
+			return nil, err // never serve a pack topic unchecked
+		}
+		topicPackMu.Lock()
+		topicPackCache, topicPackLoaded = idx, loaded
+		topicPackMu.Unlock()
+		return idx, nil
+	})
 	if err != nil {
-		if topicPackCache != nil {
-			return topicPackCache, nil // stale beats failing a game start
-		}
-		if isMissingTableErr(err) {
-			// Migration 000010 not applied yet: there are no packs, so nothing
-			// is locked. Re-check soon instead of failing every game start.
-			idx := &topicPackIndex{subjectPacks: map[string][]string{}, packSubjects: map[string][]string{}}
-			topicPackCache, topicPackLoaded = idx, time.Now().Add(-topicPackCacheTTL+time.Minute)
-			return idx, nil
-		}
-		return nil, err // any other failure: never serve a pack topic unchecked
+		return nil, err
 	}
-	idx := &topicPackIndex{subjectPacks: map[string][]string{}, packSubjects: map[string][]string{}}
-	for _, r := range rows {
-		idx.subjectPacks[r.Subject] = append(idx.subjectPacks[r.Subject], r.ProductID)
-		idx.packSubjects[r.ProductID] = append(idx.packSubjects[r.ProductID], r.Subject)
-	}
-	topicPackCache, topicPackLoaded = idx, time.Now()
-	return idx, nil
+	return v.(*topicPackIndex), nil
 }
 
 // isMissingTableErr reports "table billing_product_subjects does not exist"

@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -11,8 +12,10 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/cache"
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/config"
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/dto"
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/models"
@@ -26,6 +29,16 @@ import (
 )
 
 var googleIDTokenValidator = idtoken.Validate
+
+// errUseGoogle answers whoever tries the password of an account that signs in with Google.
+var errUseGoogle = errors.New("this account uses Google Sign-In. Please continue with Google")
+
+// acceptsPassword reports whether the account can be opened with its password. Once it is
+// linked to Google it cannot: the email of a password sign-up is never checked, so the
+// password may belong to someone who signed up with another person's email.
+func acceptsPassword(client *models.Client) bool {
+	return client.Password != "" && client.GoogleSub == nil
+}
 
 // -----------------------------------------------------------------------------
 // LOGIN SERVICES
@@ -50,9 +63,9 @@ func LoginService(ctx context.Context, req *dto.LoginRequest) (string, string, *
 		return "", "", nil, http.StatusUnauthorized, errors.New("account not active or blocked")
 	}
 
-	// 3. Verify password (OAuth-only accounts have an empty password)
-	if clientRecord.Password == "" {
-		return "", "", nil, http.StatusUnauthorized, errors.New("this account uses Google Sign-In. Please continue with Google")
+	// 3. Verify password
+	if !acceptsPassword(clientRecord) {
+		return "", "", nil, http.StatusUnauthorized, errUseGoogle
 	}
 	secret := ""
 	if config.AppConfig != nil {
@@ -77,7 +90,9 @@ func LoginService(ctx context.Context, req *dto.LoginRequest) (string, string, *
 
 // GoogleLoginService verifies a Google Sign-In ID token against the configured
 // Web OAuth client ID, signs in or creates the corresponding Client + Profile,
-// and returns SkillVerse access & refresh JWTs.
+// and returns SkillVerse access & refresh JWTs. One email is one account: an account
+// that signed up with a password and the same email becomes the Google player's, and
+// that password and the sessions opened with it stop working.
 func GoogleLoginService(ctx context.Context, req *dto.GoogleLoginRequest) (string, string, *models.Client, int, error) {
 	if req == nil || strings.TrimSpace(req.IDToken) == "" {
 		return "", "", nil, http.StatusBadRequest, errors.New("idToken is required")
@@ -110,6 +125,7 @@ func GoogleLoginService(ctx context.Context, req *dto.GoogleLoginRequest) (strin
 		bySub, subErr := repo.GetClientByGoogleSub(ctx, sub)
 		if subErr == nil && bySub != nil {
 			clientRecord = bySub
+			syncGoogleEmail(ctx, clientRecord, email)
 		} else if !errors.Is(subErr, gorm.ErrRecordNotFound) {
 			return "", "", nil, http.StatusInternalServerError, fmt.Errorf("database query error: %w", subErr)
 		}
@@ -120,12 +136,13 @@ func GoogleLoginService(ctx context.Context, req *dto.GoogleLoginRequest) (strin
 		if emailErr == nil && byEmail != nil {
 			clientRecord = byEmail
 			if sub != "" && (clientRecord.GoogleSub == nil || *clientRecord.GoogleSub != sub) {
+				// Without the link the old password would keep working, so do not sign in.
 				if linkErr := repo.LinkClientGoogleSub(ctx, clientRecord.ID, sub); linkErr != nil {
-					log.Printf("[GOOGLE_LOGIN] Warning: failed to link google_sub for client %d: %v", clientRecord.ID, linkErr)
-				} else {
-					clientRecord.GoogleSub = &sub
-					clientRecord.AuthProvider = "google"
+					return "", "", nil, http.StatusInternalServerError, fmt.Errorf("failed to link google account: %w", linkErr)
 				}
+				clientRecord.GoogleSub = &sub
+				clientRecord.AuthProvider = "google"
+				_ = cache.Delete(ctx, cache.AuthClientKey(clientRecord.ID))
 			}
 		} else if !errors.Is(emailErr, gorm.ErrRecordNotFound) {
 			return "", "", nil, http.StatusInternalServerError, fmt.Errorf("database query error: %w", emailErr)
@@ -187,6 +204,25 @@ func GoogleLoginService(ctx context.Context, req *dto.GoogleLoginRequest) (strin
 
 	log.Printf("[GOOGLE_LOGIN] New client created: ID=%d, Username=%s, Email=%s", newClient.ID, newClient.Username, newClient.Email)
 	return accessStr, refreshStr, &newClient, http.StatusCreated, nil
+}
+
+// syncGoogleEmail gives the account the email its Google account has now, so that one
+// email keeps leading to one account. An email that another account has stays there.
+func syncGoogleEmail(ctx context.Context, client *models.Client, email string) {
+	if strings.EqualFold(client.Email, email) {
+		return
+	}
+	taken, err := repo.CheckEmailExists(ctx, email)
+	if err == nil && !taken {
+		err = repo.UpdateClientEmail(ctx, client.ID, email)
+	}
+	if err != nil || taken {
+		log.Printf("[GOOGLE_LOGIN] Client %d keeps the old email (new one taken: %v, error: %v)", client.ID, taken, err)
+		return
+	}
+	client.Email = email
+	_ = cache.Delete(ctx, cache.AuthClientKey(client.ID))
+	_ = cache.InvalidateCachedProfile(ctx, client.ID)
 }
 
 func isEmailVerifiedClaim(val any) bool {
@@ -301,25 +337,14 @@ func RefreshTokenService(ctx context.Context, tokenStr string) (string, int, err
 		return "", http.StatusUnauthorized, errors.New("invalid session or refresh token. please log in again")
 	}
 
-	jti, err := utils.GenerateToken64()
-	if err != nil {
-		return "", http.StatusInternalServerError, fmt.Errorf("failed to generate token ID: %w", err)
+	// A password login that was running while the account was linked to Google.
+	if google, ok := claims["google"].(bool); ok && !google && clientRecord.GoogleSub != nil {
+		return "", http.StatusUnauthorized, errUseGoogle
 	}
 
-	accessExpiry := 30 * 24 * time.Hour
-	if config.AppConfig != nil && config.AppConfig.Server.JWTAccessTokenExpiry > 0 {
-		accessExpiry = config.AppConfig.Server.JWTAccessTokenExpiry
-	}
-
-	newAccessToken := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
-		"client_id": clientRecord.ID,
-		"email":     clientRecord.Email,
-		"exp":       time.Now().Add(accessExpiry).Unix(),
-		"jti":       jti,
-	})
-	newAccessStr, err := newAccessToken.SignedString([]byte(jwtSecret))
+	newAccessStr, err := signAccessToken(clientRecord, jwtSecret)
 	if err != nil {
-		return "", http.StatusInternalServerError, fmt.Errorf("failed to sign access token: %w", err)
+		return "", http.StatusInternalServerError, err
 	}
 
 	return newAccessStr, http.StatusOK, nil
@@ -361,9 +386,74 @@ func ClientSessionService(ctx context.Context, clientID int) (*dto.ClientSession
 }
 
 // -----------------------------------------------------------------------------
+// PASSWORD CHANGE STORAGE (Redis with In-Memory Fallback)
+// -----------------------------------------------------------------------------
+
+const (
+	// passwordChangeTTL is how long a player has to confirm a password change.
+	passwordChangeTTL = 2 * time.Minute
+	// maxPasswordChangeAttempts is how many wrong codes cancel a password change.
+	maxPasswordChangeAttempts = 5
+)
+
+// passwordChangeMem holds pending password changes when the server runs without Redis.
+var passwordChangeMem = struct {
+	sync.Mutex
+	byClient map[int]dto.ChangePasswordStash
+}{byClient: make(map[int]dto.ChangePasswordStash)}
+
+func passwordChangeKey(clientID int) string {
+	return "change-password:" + strconv.Itoa(clientID)
+}
+
+func storePasswordChange(ctx context.Context, clientID int, stash dto.ChangePasswordStash) error {
+	if config.RedisClient != nil {
+		data, err := json.Marshal(stash)
+		if err != nil {
+			return err
+		}
+		ttl := max(time.Until(stash.ExpiresAt), time.Second) // Redis keeps a key with TTL 0 forever
+		return config.RedisClient.Set(ctx, passwordChangeKey(clientID), string(data), ttl).Err()
+	}
+
+	passwordChangeMem.Lock()
+	defer passwordChangeMem.Unlock()
+	now := time.Now()
+	for id, pending := range passwordChangeMem.byClient {
+		if now.After(pending.ExpiresAt) {
+			delete(passwordChangeMem.byClient, id)
+		}
+	}
+	passwordChangeMem.byClient[clientID] = stash
+	return nil
+}
+
+// takePasswordChange removes the player's pending password change and returns it, so
+// requests sent at the same time cannot try more codes than allowed. It reports false
+// when there is none or when it has expired.
+func takePasswordChange(ctx context.Context, clientID int) (dto.ChangePasswordStash, bool) {
+	var stash dto.ChangePasswordStash
+	if config.RedisClient != nil {
+		data, err := config.RedisClient.GetDel(ctx, passwordChangeKey(clientID)).Bytes()
+		if err != nil || json.Unmarshal(data, &stash) != nil {
+			return dto.ChangePasswordStash{}, false
+		}
+	} else {
+		passwordChangeMem.Lock()
+		stash = passwordChangeMem.byClient[clientID]
+		delete(passwordChangeMem.byClient, clientID)
+		passwordChangeMem.Unlock()
+	}
+	return stash, stash.PasswordHash != "" && time.Now().Before(stash.ExpiresAt)
+}
+
+// -----------------------------------------------------------------------------
 // PASSWORD CHANGE SERVICES
 // -----------------------------------------------------------------------------
 
+// ChangePasswordRequestService checks the old password and keeps the new one, hashed,
+// until the player confirms with the code. The code is returned only outside
+// production, as in SignupSendCodeService.
 func ChangePasswordRequestService(ctx context.Context, clientID int, req *dto.ChangePasswordRequest) (string, int, error) {
 	if req.OldPassword == "" || req.NewPassword == "" {
 		return "", http.StatusBadRequest, errors.New("both oldPassword and newPassword are required")
@@ -375,6 +465,10 @@ func ChangePasswordRequestService(ctx context.Context, clientID int, req *dto.Ch
 			return "", http.StatusNotFound, errors.New("client not found")
 		}
 		return "", http.StatusInternalServerError, fmt.Errorf("database error: %w", err)
+	}
+
+	if !acceptsPassword(clientRecord) {
+		return "", http.StatusBadRequest, errUseGoogle
 	}
 
 	secret := ""
@@ -391,21 +485,14 @@ func ChangePasswordRequestService(ctx context.Context, clientID int, req *dto.Ch
 		return "", http.StatusInternalServerError, errors.New("failed to generate verification OTP")
 	}
 
-	stash := dto.ChangePasswordStash{
-		OTP:         otpCode,
-		NewPassword: req.NewPassword,
-	}
-	stashBytes, err := json.Marshal(stash)
+	hashed, err := bcrypt.GenerateFromPassword([]byte(req.NewPassword+secret), 12)
 	if err != nil {
-		return "", http.StatusInternalServerError, fmt.Errorf("failed to serialize password change details: %w", err)
+		return "", http.StatusInternalServerError, fmt.Errorf("failed to hash new password: %w", err)
 	}
 
-	if config.RedisClient != nil {
-		key := "change-password:" + strconv.Itoa(clientID)
-		err = config.RedisClient.Set(ctx, key, string(stashBytes), 2*time.Minute).Err()
-		if err != nil {
-			return "", http.StatusInternalServerError, fmt.Errorf("failed to save verification details to Redis: %w", err)
-		}
+	stash := dto.ChangePasswordStash{OTP: otpCode, PasswordHash: string(hashed), ExpiresAt: time.Now().Add(passwordChangeTTL)}
+	if err := storePasswordChange(ctx, clientID, stash); err != nil {
+		return "", http.StatusInternalServerError, fmt.Errorf("failed to save verification details: %w", err)
 	}
 
 	// Log Change Password OTP prominently
@@ -413,49 +500,42 @@ func ChangePasswordRequestService(ctx context.Context, clientID int, req *dto.Ch
 	log.Printf("[CHANGE PASSWORD OTP] Generated OTP: >>> %s <<< for Client ID: %d (Email: %s)", otpCode, clientID, clientRecord.Email)
 	log.Printf("================================================================")
 
+	if config.AppConfig != nil && config.AppConfig.IsProduction() {
+		return "", http.StatusOK, nil
+	}
 	return otpCode, http.StatusOK, nil
 }
 
+// ChangePasswordVerifyService saves the new password once the player confirms with the
+// code. A wrong code is a 400, not a 401: the app treats a 401 as an expired session and
+// sends the request again, which would use up two tries.
 func ChangePasswordVerifyService(ctx context.Context, clientID int, req *dto.ChangePasswordVerifyRequest) (int, error) {
 	if req.OTP == "" {
 		return http.StatusBadRequest, errors.New("OTP is required")
 	}
 
-	key := "change-password:" + strconv.Itoa(clientID)
-	stashJSON := ""
-	if config.RedisClient != nil {
-		var err error
-		stashJSON, err = config.RedisClient.Get(ctx, key).Result()
-		if err != nil {
-			return http.StatusUnauthorized, errors.New("no OTP found or expired. Request password change first")
+	stash, ok := takePasswordChange(ctx, clientID)
+	if !ok {
+		return http.StatusBadRequest, errors.New("no OTP found or expired. Request password change first")
+	}
+
+	if subtle.ConstantTimeCompare([]byte(req.OTP), []byte(stash.OTP)) != 1 {
+		stash.Attempts++
+		if stash.Attempts >= maxPasswordChangeAttempts {
+			return http.StatusBadRequest, errors.New("invalid OTP. Too many wrong tries, request password change again")
 		}
+		if err := storePasswordChange(ctx, clientID, stash); err != nil {
+			return http.StatusInternalServerError, fmt.Errorf("failed to save verification details: %w", err)
+		}
+		return http.StatusBadRequest, errors.New("invalid OTP")
 	}
 
-	var stash dto.ChangePasswordStash
-	if err := json.Unmarshal([]byte(stashJSON), &stash); err != nil {
-		return http.StatusInternalServerError, fmt.Errorf("failed to parse verification details: %w", err)
+	// Cancel the refresh token first, so nobody who signed in with the old password can
+	// renew that session. Access tokens already issued work until they expire.
+	if err := repo.UpdateClientRefreshToken(ctx, clientID, nil); err != nil {
+		return http.StatusInternalServerError, fmt.Errorf("failed to clear refresh token in database: %w", err)
 	}
-
-	if req.OTP != stash.OTP {
-		return http.StatusUnauthorized, errors.New("invalid OTP")
-	}
-
-	if config.RedisClient != nil {
-		_ = config.RedisClient.Del(ctx, key).Err()
-	}
-
-	secret := ""
-	if config.AppConfig != nil {
-		secret = config.AppConfig.Server.PasswordSecret
-	}
-	combined := stash.NewPassword + secret
-	hashed, err := bcrypt.GenerateFromPassword([]byte(combined), 12)
-	if err != nil {
-		return http.StatusInternalServerError, fmt.Errorf("failed to hash new password: %w", err)
-	}
-
-	err = repo.UpdateClientPassword(ctx, clientID, string(hashed))
-	if err != nil {
+	if err := repo.UpdateClientPassword(ctx, clientID, stash.PasswordHash); err != nil {
 		return http.StatusInternalServerError, fmt.Errorf("failed to save new password to database: %w", err)
 	}
 
@@ -465,107 +545,40 @@ func ChangePasswordVerifyService(ctx context.Context, clientID int, req *dto.Cha
 }
 
 // -----------------------------------------------------------------------------
-// FORGOT / RESET PASSWORD SERVICES
-// -----------------------------------------------------------------------------
-
-func ForgotPasswordRequestService(ctx context.Context, req *dto.ForgotPasswordRequest) (string, int, error) {
-	if req.Email == "" {
-		return "", http.StatusBadRequest, errors.New("email is required")
-	}
-
-	clientRecord, err := repo.GetClientByEmail(ctx, req.Email)
-	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			// Don't leak user existence; return standard success message
-			return "", http.StatusOK, nil
-		}
-		return "", http.StatusInternalServerError, fmt.Errorf("database error: %w", err)
-	}
-
-	// Generate secure 64-char reset token
-	resetToken, err := utils.GenerateToken64()
-	if err != nil {
-		return "", http.StatusInternalServerError, errors.New("failed to generate reset token")
-	}
-
-	// Store in Redis with 15-minute expiration
-	if config.RedisClient != nil {
-		err = config.RedisClient.Set(ctx, "forgot-password:"+resetToken, strconv.Itoa(clientRecord.ID), 15*time.Minute).Err()
-		if err != nil {
-			return "", http.StatusInternalServerError, fmt.Errorf("failed to save reset token in Redis: %w", err)
-		}
-	}
-
-	// Log Forgot Password Token prominently
-	log.Printf("================================================================")
-	log.Printf("[FORGOT PASSWORD TOKEN] Generated Reset Token: >>> %s <<< for Email: %s", resetToken, req.Email)
-	log.Printf("================================================================")
-
-	return resetToken, http.StatusOK, nil
-}
-
-func ForgotPasswordVerifyTokenService(ctx context.Context, req *dto.ForgotPasswordVerifyTokenRequest) (int, error) {
-	if req.Token == "" {
-		return http.StatusBadRequest, errors.New("token is required")
-	}
-
-	if config.RedisClient != nil {
-		exists, err := config.RedisClient.Exists(ctx, "forgot-password:"+req.Token).Result()
-		if err != nil || exists == 0 {
-			return http.StatusUnauthorized, errors.New("invalid or expired reset token")
-		}
-	}
-
-	return http.StatusOK, nil
-}
-
-func ResetPasswordVerifyService(ctx context.Context, req *dto.ResetPasswordVerifyRequest) (int, error) {
-	if req.Token == "" || req.NewPassword == "" {
-		return http.StatusBadRequest, errors.New("token and newPassword are required")
-	}
-
-	clientIDStr := ""
-	if config.RedisClient != nil {
-		var err error
-		clientIDStr, err = config.RedisClient.Get(ctx, "forgot-password:"+req.Token).Result()
-		if err != nil || clientIDStr == "" {
-			return http.StatusUnauthorized, errors.New("invalid or expired reset token")
-		}
-	}
-
-	clientID, err := strconv.Atoi(clientIDStr)
-	if err != nil {
-		return http.StatusInternalServerError, errors.New("invalid client ID stored in reset token")
-	}
-
-	secret := ""
-	if config.AppConfig != nil {
-		secret = config.AppConfig.Server.PasswordSecret
-	}
-	combined := req.NewPassword + secret
-	hashed, err := bcrypt.GenerateFromPassword([]byte(combined), 12)
-	if err != nil {
-		return http.StatusInternalServerError, fmt.Errorf("failed to hash password: %w", err)
-	}
-
-	if err := repo.UpdateClientPassword(ctx, clientID, string(hashed)); err != nil {
-		return http.StatusInternalServerError, fmt.Errorf("failed to update password: %w", err)
-	}
-
-	// Invalidate reset token and refresh token
-	if config.RedisClient != nil {
-		_ = config.RedisClient.Del(ctx, "forgot-password:"+req.Token).Err()
-	}
-	_ = repo.UpdateClientRefreshToken(ctx, clientID, nil)
-
-	log.Printf("[RESET PASSWORD] Successfully reset password for Client ID: %d\n", clientID)
-
-	return http.StatusOK, nil
-}
-
-// -----------------------------------------------------------------------------
 // TOKEN GENERATION HELPER
 // -----------------------------------------------------------------------------
+
+// tokenClaims are the claims of access and refresh tokens. "google" says whether the
+// account was linked to Google when the token was issued: linking it ends the sessions
+// from before, see acceptsPassword.
+func tokenClaims(client *models.Client, expiry time.Duration) jwt.MapClaims {
+	return jwt.MapClaims{
+		"client_id": client.ID,
+		"email":     client.Email,
+		"exp":       time.Now().Add(expiry).Unix(),
+		"google":    client.GoogleSub != nil,
+	}
+}
+
+// signAccessToken issues an access token. Only access tokens have a "jti": the auth
+// middleware needs it to open the API, and logout revokes it.
+func signAccessToken(client *models.Client, jwtSecret string) (string, error) {
+	jti, err := utils.GenerateToken64()
+	if err != nil {
+		return "", fmt.Errorf("failed to generate token ID: %w", err)
+	}
+	expiry := 30 * 24 * time.Hour
+	if config.AppConfig != nil && config.AppConfig.Server.JWTAccessTokenExpiry > 0 {
+		expiry = config.AppConfig.Server.JWTAccessTokenExpiry
+	}
+	claims := tokenClaims(client, expiry)
+	claims["jti"] = jti
+	signed, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(jwtSecret))
+	if err != nil {
+		return "", fmt.Errorf("failed to sign access token: %w", err)
+	}
+	return signed, nil
+}
 
 func GenerateTokensForClient(ctx context.Context, clientRecord *models.Client) (string, string, error) {
 	jwtSecret := ""
@@ -576,37 +589,17 @@ func GenerateTokensForClient(ctx context.Context, clientRecord *models.Client) (
 		return "", "", errors.New("JWT secret is not configured")
 	}
 
-	jti, err := utils.GenerateToken64()
+	accessStr, err := signAccessToken(clientRecord, jwtSecret)
 	if err != nil {
-		return "", "", fmt.Errorf("failed to generate token ID: %w", err)
+		return "", "", err
 	}
 
-	accessExpiry := 30 * 24 * time.Hour
-	if config.AppConfig != nil && config.AppConfig.Server.JWTAccessTokenExpiry > 0 {
-		accessExpiry = config.AppConfig.Server.JWTAccessTokenExpiry
-	}
 	refreshExpiry := 180 * 24 * time.Hour
 	if config.AppConfig != nil && config.AppConfig.Server.JWTRefreshTokenExpiry > 0 {
 		refreshExpiry = config.AppConfig.Server.JWTRefreshTokenExpiry
 	}
 
-	accessToken := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
-		"client_id": clientRecord.ID,
-		"email":     clientRecord.Email,
-		"exp":       time.Now().Add(accessExpiry).Unix(),
-		"jti":       jti,
-	})
-	accessStr, err := accessToken.SignedString([]byte(jwtSecret))
-	if err != nil {
-		return "", "", fmt.Errorf("failed to sign access token: %w", err)
-	}
-
-	refreshToken := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
-		"client_id": clientRecord.ID,
-		"email":     clientRecord.Email,
-		"exp":       time.Now().Add(refreshExpiry).Unix(),
-	})
-	refreshStr, err := refreshToken.SignedString([]byte(jwtSecret))
+	refreshStr, err := jwt.NewWithClaims(jwt.SigningMethodHS256, tokenClaims(clientRecord, refreshExpiry)).SignedString([]byte(jwtSecret))
 	if err != nil {
 		return "", "", fmt.Errorf("failed to sign refresh token: %w", err)
 	}

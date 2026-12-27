@@ -53,7 +53,7 @@ persistence/finalization failure.
 | Timeout | client posts `option: "timeout"` when `remaining_time_ms` runs out; any later request also resolves it |
 
 There is no disconnect pause: a backgrounded app keeps the clock running. Sessions
-expire after 5 minutes of inactivity (`SessionInactivityTTL`).
+expire 30 minutes after they start (`SessionInactivityTTL`).
 
 ## Question event
 
@@ -104,7 +104,7 @@ Wallet debits for power-ups are unchanged by this protocol.
 | Wrong | Zero points and end with `wrong_answer` |
 | Timeout | Zero points and end with `timeout` |
 | Reach the end | End with `completed` |
-| Inactivity | Session expires and is treated as `abandoned` |
+| Not finished within 30 minutes | Session expires and is treated as `abandoned` |
 
 Only reaching the end without a wrong answer or timeout sets
 `completed_successfully: true`. A run with skips can still complete. Each answer

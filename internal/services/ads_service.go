@@ -37,6 +37,7 @@ import (
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/repo"
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/services/admob"
 	"github.com/google/uuid"
+	"golang.org/x/sync/errgroup"
 	"gorm.io/gorm"
 )
 
@@ -190,17 +191,32 @@ func adRequestPolicy() dto.AdRequestPolicyDTO {
 // load, how to request them, and what is left today.
 func GetAdsConfig(ctx context.Context, clientID int) (*dto.AdsConfigDTO, int, error) {
 	now := adsNow()
-	premium, err := IsPremium(ctx, clientID)
-	if err != nil {
-		return nil, http.StatusInternalServerError, fmt.Errorf("failed to read subscription: %w", err)
-	}
-	counts, err := repo.AdRewardCountsToday(ctx, clientID, utcDayStart(now), now)
-	if err != nil {
-		return nil, http.StatusInternalServerError, fmt.Errorf("failed to read ad rewards: %w", err)
-	}
-	tokens, err := repo.GetPowerUpTokens(ctx, clientID)
-	if err != nil {
-		return nil, http.StatusInternalServerError, fmt.Errorf("failed to read power-ups: %w", err)
+	var (
+		premium bool
+		counts  map[string]int
+		tokens  map[string]int
+	)
+	g, gCtx := errgroup.WithContext(ctx)
+	g.Go(func() (err error) {
+		if premium, err = IsPremium(gCtx, clientID); err != nil {
+			return fmt.Errorf("failed to read subscription: %w", err)
+		}
+		return nil
+	})
+	g.Go(func() (err error) {
+		if counts, err = repo.AdRewardCountsToday(gCtx, clientID, utcDayStart(now), now); err != nil {
+			return fmt.Errorf("failed to read ad rewards: %w", err)
+		}
+		return nil
+	})
+	g.Go(func() (err error) {
+		if tokens, err = repo.GetPowerUpTokens(gCtx, clientID); err != nil {
+			return fmt.Errorf("failed to read power-ups: %w", err)
+		}
+		return nil
+	})
+	if err := g.Wait(); err != nil {
+		return nil, http.StatusInternalServerError, err
 	}
 	ready := adsReady()
 	total := 0

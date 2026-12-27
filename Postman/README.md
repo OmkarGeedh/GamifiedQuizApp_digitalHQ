@@ -11,7 +11,7 @@ This directory contains the complete set of Postman collections and environment 
 | **`GamifiedQuizApp.postman_environment.json`** | Environment variables (`baseUrl`, `accessToken`, `refreshToken`, `otp`, `sessionId`, `currentQuestion`, `topic`, `wsUrl`). |
 | **`MCQ_Game_API.postman_collection.json`** | **[NEW]** Dedicated collection for Solo Player MCQ Game: Questions, Session lifecycle, Scoring with Combos & Speed multipliers, 50:50 power-up, and WebSocket Sudden Death engine. |
 | **`GamifiedQuizApp_Full.postman_collection.json`** | Unified master collection containing all System, Auth, Profile, and MCQ Game endpoints. |
-| **`Auth.postman_collection.json`** | Dedicated collection for Authentication, Registration, 2FA OTP, Sessions, and Passwords. |
+| **`Auth.postman_collection.json`** | Dedicated collection for Authentication, Registration, Sessions, and Password Change. |
 | **`Profile.postman_collection.json`** | Dedicated collection for Client Profile, Gamification Stats (Gems, Coins, Level, XP, Weekly Rank), and 7-Day Streaks. |
 
 ---
@@ -68,9 +68,6 @@ The requests in **`MCQ_Game_API.postman_collection.json`** are numbered sequenti
 7. **`7. Abandon Session`** (`POST /api/v1/quiz/sessions/abandon`):
    - Abandons an active session without rewards.
 
-8. **`8. Game History`** (`GET /api/v1/quiz/history?limit=10&offset=0`):
-   - Retrieves paginated list of all past quiz runs with final scores and dates.
-
-9. **`9. Sudden Death Live Game (WebSocket)`**:
+8. **`8. Sudden Death Live Game (WebSocket)`**:
    - Connects to `{{wsUrl}}/ws/game?session_id={{sessionId}}&token={{accessToken}}`.
    - Native WebSocket connection with real-time 15-second per-question timer, server-authoritative grading, and automatic question progression.

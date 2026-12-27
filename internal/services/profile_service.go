@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -160,10 +161,10 @@ func GetOrCreateProfile(ctx context.Context, clientID int) (*models.Profile, err
 
 	if profile.FullName == "" {
 		profile.FullName = "Player"
-		if client, err := repo.GetClientByID(ctx, clientID); err == nil && client != nil && client.Username != "" {
+		if client, err := repo.GetClientContact(ctx, clientID); err == nil && client != nil && client.Username != "" {
 			profile.FullName = client.Username
 		}
-		if err := repo.UpdateProfile(ctx, profile); err != nil {
+		if err := repo.UpdateProfileColumns(ctx, profile, "full_name"); err != nil {
 			return nil, fmt.Errorf("failed to initialize profile: %w", err)
 		}
 	}
@@ -192,7 +193,7 @@ func GetOrCreateProfile(ctx context.Context, clientID int) (*models.Profile, err
 		}
 
 		profile.LastActiveDate = todayDate
-		_ = repo.UpdateProfile(ctx, profile)
+		_ = repo.UpdateProfileColumns(ctx, profile, "current_streak", "highest_streak", "last_active_date")
 		_ = repo.RecordDailyActivity(ctx, clientID, todayStr)
 	}
 
@@ -206,16 +207,16 @@ func GetMyProfile(ctx context.Context, clientID int) (*dto.ProfileResponseDTO, i
 	}
 
 	var (
-		client     *models.Client
-		last7Days  []dto.DayStreakDTO
-		weeklyRank int
+		client                  *models.Client
+		last7Days               []dto.DayStreakDTO
+		weeklyScore, weeklyRank int
 	)
 
 	g, gCtx := errgroup.WithContext(ctx)
 
 	g.Go(func() error {
 		var cErr error
-		client, cErr = repo.GetClientByID(gCtx, clientID)
+		client, cErr = repo.GetClientContact(gCtx, clientID)
 		return cErr
 	})
 
@@ -229,10 +230,10 @@ func GetMyProfile(ctx context.Context, clientID int) (*dto.ProfileResponseDTO, i
 	})
 
 	g.Go(func() error {
-		var rErr error
-		weeklyRank, rErr = repo.CalculateWeeklyRank(gCtx, profile.WeeklyScore, clientID)
-		if rErr != nil {
-			weeklyRank = 1
+		var wErr error
+		if weeklyScore, weeklyRank, wErr = repo.WeeklyStanding(gCtx, clientID); wErr != nil {
+			log.Printf("weekly standing unavailable for client %d: %v", clientID, wErr)
+			weeklyScore, weeklyRank = 0, 1
 		}
 		return nil
 	})
@@ -252,7 +253,7 @@ func GetMyProfile(ctx context.Context, clientID int) (*dto.ProfileResponseDTO, i
 		Level:               profile.Level,
 		Experience:          profile.Experience,
 		NextLevelExperience: nextLevelExp,
-		WeeklyScore:         profile.WeeklyScore,
+		WeeklyScore:         weeklyScore,
 		WeeklyRank:          weeklyRank,
 	}
 
@@ -295,7 +296,7 @@ func GetMyProfile(ctx context.Context, clientID int) (*dto.ProfileResponseDTO, i
 		Level:           profile.Level,
 		Experience:      profile.Experience,
 		NextLevelExp:    nextLevelExp,
-		WeeklyScore:     profile.WeeklyScore,
+		WeeklyScore:     weeklyScore,
 		WeeklyRank:      weeklyRank,
 		Stats:           stats,
 		Streak:          streak,
@@ -390,7 +391,7 @@ func UpdateMyProfile(ctx context.Context, clientID int, req *dto.UpdateProfileRe
 	var newName *string
 	if req.Name != nil && *req.Name != "" {
 		name := *req.Name
-		client, err := repo.GetClientByID(ctx, clientID)
+		client, err := repo.GetClientContact(ctx, clientID)
 		if err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return nil, http.StatusNotFound, errors.New("client not found")

@@ -188,7 +188,7 @@ Pre-configured Postman collection and environment files are available in the [`p
 
 ## 📚 7. Architecture & Specifications
 
-- [Points, Scoring & Rewards Specification](docs/points_calculation.md): Comprehensive breakdown of the `CalculatePoints` algorithm, the theoretical `maxScore` formula, currency economy (Coins, XP, Gems), the level formula, and the 5-minute inactivity session TTL.
+- [Points, Scoring & Rewards Specification](docs/points_calculation.md): Comprehensive breakdown of the `CalculatePoints` algorithm, the theoretical `maxScore` formula, currency economy (Coins, XP, Gems), the level formula, and the 30-minute limit for a game.
 - [Sudden Death WebSocket API Contract](docs/sudden_death.md): Connection and auth, message envelope, every inbound/outbound payload with examples, and the session lifecycle diagram.
 - [WebSocket Low-Latency Optimization](docs/websocket_low_latency_optimization.md): Sub-millisecond Sudden Death optimization guide, asynchronous persistence decoupling, dedicated write pump, and pre-computed question cache.
 - [Authentication Specification](docs/auth.md): Complete guide to JWT lifecycle, refresh tokens, dual-prefix routing, and signup/password OTP verification.

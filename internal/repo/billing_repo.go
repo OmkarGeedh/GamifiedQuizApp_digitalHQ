@@ -81,7 +81,8 @@ func GrantConsumable(ctx context.Context, g ConsumableGrant) (*ConsumableGrantRe
 	out := &ConsumableGrantResult{}
 	now := time.Now().UTC()
 
-	err := GetDB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := inTx(ctx, func(tx *gorm.DB) error {
+		*out = ConsumableGrantResult{}
 		res := tx.Exec(
 			`INSERT INTO play_purchases (client_id, product_id, purchase_token, order_id, quantity, coins, gems,
 			                             state, consumed, test_purchase, purchased_at, created_at)
@@ -233,7 +234,8 @@ func RevokeConsumable(ctx context.Context, token, tokenHash, source string) (*Re
 	out := &RevokeResult{}
 	now := time.Now().UTC()
 
-	err := GetDB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := inTx(ctx, func(tx *gorm.DB) error {
+		*out = RevokeResult{}
 		var rows []struct {
 			ClientID  int
 			ProductID string
@@ -262,7 +264,7 @@ func RevokeConsumable(ctx context.Context, token, tokenHash, source string) (*Re
 
 		// Lock the player row so the amount taken matches the balance it is taken from.
 		var p models.Profile
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+		if err := tx.Clauses(clause.Locking{Strength: "NO KEY UPDATE"}).
 			Select("id, coins, gems").Where("id = ?", r.ClientID).First(&p).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return nil // player deleted: nothing to take back
@@ -350,7 +352,7 @@ func UpsertSubscription(ctx context.Context, s models.ClientSubscription) error 
 	if s.LinkedPurchaseToken != "" {
 		linked = s.LinkedPurchaseToken
 	}
-	return GetDB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	return inTx(ctx, func(tx *gorm.DB) error {
 		res := tx.Exec(
 			`INSERT INTO client_subscriptions (purchase_token, client_id, product_id, linked_purchase_token, status,
 			                                   expires_at, auto_renewing, acknowledged, latest_order_id, test_purchase,

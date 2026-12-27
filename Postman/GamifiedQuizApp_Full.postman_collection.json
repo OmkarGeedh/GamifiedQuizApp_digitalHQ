@@ -57,6 +57,20 @@
 			"item": [
 				{
 					"name": "Signup: Send Verification Code",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"exec": [
+									"var data = pm.response.json().data;",
+									"if (data && data.otp) { // not in production",
+									"    pm.environment.set(\"otp\", data.otp);",
+									"}"
+								],
+								"type": "text/javascript"
+							}
+						}
+					],
 					"request": {
 						"method": "POST",
 						"header": [
@@ -90,6 +104,20 @@
 				},
 				{
 					"name": "Signup: Resend Verification Code",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"exec": [
+									"var data = pm.response.json().data;",
+									"if (data && data.otp) { // not in production",
+									"    pm.environment.set(\"otp\", data.otp);",
+									"}"
+								],
+								"type": "text/javascript"
+							}
+						}
+					],
 					"request": {
 						"method": "POST",
 						"header": [
@@ -137,7 +165,7 @@
 						],
 						"body": {
 							"mode": "raw",
-							"raw": "{\n  \"email\": \"test@gmail.com\",\n  \"code\": \"123456\"\n}"
+							"raw": "{\n  \"email\": \"test@gmail.com\",\n  \"code\": \"{{otp}}\"\n}"
 						},
 						"url": {
 							"raw": "{{baseUrl}}/auth/signup/verify",
@@ -855,62 +883,7 @@
 					"response": []
 				},
 				{
-					"name": "8. Game History (Paginated)",
-					"event": [
-						{
-							"listen": "test",
-							"script": {
-								"exec": [
-									"pm.test(\"Status code is 200\", function () {",
-									"    pm.response.to.have.status(200);",
-									"});",
-									"var jsonData = pm.response.json();",
-									"pm.test(\"History returned with pagination\", function () {",
-									"    pm.expect(jsonData.success).to.be.true;",
-									"    pm.expect(jsonData.data).to.have.property(\"sessions\");",
-									"    pm.expect(jsonData.data).to.have.property(\"total\");",
-									"});"
-								],
-								"type": "text/javascript"
-							}
-						}
-					],
-					"request": {
-						"method": "GET",
-						"header": [
-							{
-								"key": "Accept",
-								"value": "application/json"
-							}
-						],
-						"url": {
-							"raw": "{{baseUrl}}/api/v1/quiz/history?limit=10&offset=0",
-							"host": [
-								"{{baseUrl}}"
-							],
-							"path": [
-								"api",
-								"v1",
-								"quiz",
-								"history"
-							],
-							"query": [
-								{
-									"key": "limit",
-									"value": "10"
-								},
-								{
-									"key": "offset",
-									"value": "0"
-								}
-							]
-						},
-						"description": "Retrieves the authenticated player's past quiz sessions."
-					},
-					"response": []
-				},
-				{
-					"name": "9. Sudden Death Live Game (WebSocket)",
+					"name": "8. Sudden Death Live Game (WebSocket)",
 					"request": {
 						"method": "GET",
 						"header": [

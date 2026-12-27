@@ -55,7 +55,7 @@ func claimReward(ctx context.Context, clientID int, txType, refID, currency stri
 	}
 	var out RewardPayout
 
-	err := GetDB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := inTx(ctx, func(tx *gorm.DB) error {
 		if tx.Dialector.Name() == "postgres" {
 			// Released automatically when the transaction ends.
 			if err := tx.Exec(`SELECT pg_advisory_xact_lock(hashtext('reward_claim'), ?)`, clientID).Error; err != nil {

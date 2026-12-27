@@ -150,7 +150,8 @@ func ChargePowerUp(ctx context.Context, c PowerUpCharge) (*PowerUpChargeResult, 
 	now := time.Now().UTC()
 	ref := PowerUpUseRef(c.SessionID, c.QuestionKey, c.PowerUp)
 
-	err := GetDB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := inTx(ctx, func(tx *gorm.DB) error {
+		*out = PowerUpChargeResult{Result: c.Result}
 		paid := false
 		if c.PayWith == models.PayWithToken || c.PayWith == "" {
 			var left []int
@@ -267,10 +268,11 @@ const adRewardColumns = `id, client_id, placement, source, status, reward_curren
 // decided and paid in the same transaction. A pending request for the same
 // placement is reused instead of creating another.
 func CreateAdReward(ctx context.Context, r AdRewardRequest) (row *models.AdReward, reused bool, err error) {
-	err = GetDB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err = inTx(ctx, func(tx *gorm.DB) error {
+		row, reused = nil, false
 		// One request at a time per player, so two taps cannot both pass the caps.
 		var p models.Profile
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id").Where("id = ?", r.ClientID).First(&p).Error; err != nil {
+		if err := tx.Clauses(clause.Locking{Strength: "NO KEY UPDATE"}).Select("id").Where("id = ?", r.ClientID).First(&p).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return ErrProfileNotFound
 			}
@@ -459,7 +461,8 @@ func FulfillAdReward(ctx context.Context, f SSVFulfillment) (*models.AdReward, s
 	}
 
 	outcome := SSVFulfilled
-	err = GetDB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err = inTx(ctx, func(tx *gorm.DB) error {
+		outcome = SSVFulfilled
 		currency, amount, err := f.Decide(tx, row.ClientID, row.Placement)
 		if err != nil {
 			return err
@@ -521,7 +524,7 @@ func ExpireAdRewards(ctx context.Context, now time.Time) (int64, error) {
 func ClaimPassReward(ctx context.Context, clientID int, currency string, amount int, ref string) (int, error) {
 	var after int
 	now := time.Now().UTC()
-	err := GetDB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := inTx(ctx, func(tx *gorm.DB) error {
 		var seen []int
 		if err := tx.Raw(`SELECT 1 FROM wallet_ledger WHERE client_id = ? AND transaction_type = ? AND currency = ? AND reference_id = ?`,
 			clientID, models.TxTypePassReward, currency, ref).Scan(&seen).Error; err != nil {

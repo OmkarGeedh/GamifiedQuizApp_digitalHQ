@@ -203,6 +203,25 @@ func TestRouteRegistrationBothPrefixes(t *testing.T) {
 		}
 	}
 
+	// Removed on purpose: the password reset handed its token to anyone who asked,
+	// and no client ever used either feature. They must not come back by accident.
+	for _, removed := range []struct{ method, path string }{
+		{http.MethodPost, "/auth/forgot-password"},
+		{http.MethodPost, "/auth/forgot-password/verify"},
+		{http.MethodPost, "/auth/forgot-password/reset"},
+		{http.MethodGet, "/quiz/history"},
+	} {
+		for _, prefix := range []string{"", "/api/v1"} {
+			req, _ := http.NewRequest(removed.method, prefix+removed.path, strings.NewReader(`{}`))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+			if w.Code != http.StatusNotFound {
+				t.Errorf("expected removed route %s %s to return 404, got %d", removed.method, prefix+removed.path, w.Code)
+			}
+		}
+	}
+
 	// AdMob's signed callback has no player session: it exists under both
 	// prefixes and refuses unsigned requests (400/503, never 404 or 200).
 	for _, path := range []string{"/ads/ssv", "/api/v1/ads/ssv"} {

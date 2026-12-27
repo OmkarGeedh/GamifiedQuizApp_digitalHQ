@@ -41,7 +41,7 @@ graph TD
 2. **Password Security**: Passwords are never stored in plaintext and never hashed with standard bcrypt alone. Passwords are salted and peppered: `bcrypt(password + PASSWORD_SECRET)`.
 3. **Stateless JWTs with Secure Cookies**: Login and signup issue both a short-to-medium lived Access Token and a long-lived Refresh Token. Tokens are delivered both in the JSON response payload and via `HttpOnly`, `SameSite=Lax` secure cookies (`clientAccessToken`, `clientRefreshToken`).
 4. **JTI Revocation & Redis Blacklisting**: On logout, the Access Token's unique `jti` (JWT ID) is blacklisted in Redis for the remaining duration of its TTL, preventing token reuse even before natural expiration.
-5. **Zero-Downtime Redis Fallback**: If Redis is offline or unconfigured, rate limiting, signup cooldowns, and OTP stashes degrade seamlessly to thread-safe in-memory maps (`sync.RWMutex`), ensuring unit tests and offline environments run smoothly.
+5. **Running Without Redis**: If Redis is not configured, or not reachable when the server starts, sign-up cooldowns, limits and codes and pending password changes are kept in memory (per instance, lost on restart). Two protections are off: the per-IP request limit on `/auth` and the logout blacklist (point 4).
 
 ---
 
@@ -49,8 +49,11 @@ graph TD
 
 | Token Type | Claim Payload | Default Lifetime | Storage / Transmission |
 | :--- | :--- | :--- | :--- |
-| **Access Token** | `client_id`, `email`, `exp`, `jti` | 30 days (configurable via `JWT_ACCESS_TOKEN_EXPIRY`) | Response JSON + `clientAccessToken` cookie + `Authorization: Bearer <token>` header |
-| **Refresh Token** | `client_id`, `email`, `exp` | 90 days (configurable via `JWT_REFRESH_TOKEN_EXPIRY`) | Response JSON + `clientRefreshToken` cookie + DB `clients.refresh_token` |
+| **Access Token** | `client_id`, `email`, `google`, `exp`, `jti` | 30 days (configurable via `JWT_ACCESS_TOKEN_EXPIRY_DAYS`) | Response JSON + `clientAccessToken` cookie + `Authorization: Bearer <token>` header |
+| **Refresh Token** | `client_id`, `email`, `google`, `exp` | 180 days (configurable via `JWT_REFRESH_TOKEN_EXPIRY_DAYS`) | Response JSON + `clientRefreshToken` cookie + DB `clients.refresh_token` |
+
+- Only access tokens have a `jti`, and only they open the API. A refresh token sent as `Bearer` gets a `401`: it can only be exchanged at `/auth/refresh`.
+- `google` says whether the account was linked to Google when the token was issued (see [Google Sign-In](#4-google-sign-in)).
 
 ### WebSocket Token Authentication
 WebSockets (`/ws/game` and `/api/v1/ws/game`) cannot send custom HTTP headers during the browser upgrade handshake. Clients authenticate by supplying the JWT Access Token in the query parameter:
@@ -143,11 +146,25 @@ All requests and responses use standard JSON with the response envelope:
   }
   ```
 
+#### 4. Google Sign-In
+- **Endpoint**: `POST /auth/google` (or `/api/v1/auth/google`)
+- **Request Body**: `{"idToken": "<Google ID token>"}`
+- **Success Response**: As for login, with `201 Created` when the account is new.
+
+One email is one account:
+
+- **An account with the same email already exists**: Google opens that account, and from then on only Google does. Nobody checks the email of a password sign-up, so the password may belong to somebody else. Login with it gets a `401` ("Please continue with Google"), and sessions opened with it end within a minute. Tokens issued before the `google` claim existed stay valid until they expire.
+- **The player's Google email has changed**: The account is found by its Google ID and takes over the new email, unless another account already has it.
+- **Password sign-up with the email of a Google player**: `409`.
+
 ---
 
 ### 3.2 Registration & Signup Flow (`/auth/signup`)
 
-Registration is a two-step verified flow to prevent spam and verify email ownership.
+There are two ways to sign up:
+
+- `POST /auth/signup` creates the account at once and does **not** check the email address. The app uses this one.
+- The two-step flow below asks for a code first. It is meant to confirm the address, but no email is sent yet. No app screen uses it.
 
 ```mermaid
 sequenceDiagram
@@ -159,15 +176,15 @@ sequenceDiagram
 
     Player->>App: POST /auth/signup/send-code (details, email, password)
     App->>DB: Check if email already registered
-    App->>Cache: Enforce 60s cooldown & rate limit (max 5 / 10m)
+    App->>Cache: Enforce 60s cooldown & rate limit (max 5 / 15m)
     App->>Cache: Store PendingSignupData (TTL: 10m)
-    App-->>Player: 200 OK { message: "Verification code sent successfully" }
+    App-->>Player: 200 OK { message: "Verification code sent to ..." }
 
-    Note over Player,App: User inspects OTP from email (or terminal logs in dev)
+    Note over Player,App: No email is sent yet. The code is in the server log and, outside production, in the response
 
     Player->>App: POST /auth/signup/verify (email, 6-digit OTP)
     App->>Cache: Fetch pending signup & verify OTP
-    App->>DB: Atomic Tx: Insert client & client_profile (0 coins, 0 gems, Level 1)
+    App->>DB: Insert the clients row (100 coins, 10 gems, level 1)
     App->>Cache: Invalidate pending signup key
     App->>App: Generate Access & Refresh Tokens
     App-->>Player: 201 Created { accessToken, refreshToken, client }
@@ -178,15 +195,15 @@ sequenceDiagram
 - **Request Body**:
   ```json
   {
-    "username": "new_player",
+    "displayName": "new_player",
     "email": "new_player@example.com",
-    "password": "securepassword123",
-    "phone": "+1987654321"
+    "password": "securepassword123"
   }
   ```
 - **Rate Limit & Cooldown**:
-  - Max 5 verification requests per email per 10-minute window.
+  - Max 5 verification requests per email per 15-minute window.
   - 60-second cooldown between resend requests.
+- **Code**: 6 random digits, valid for 10 minutes. 5 wrong tries cancel it.
 
 #### Resend Code
 - **Endpoint**: `POST /auth/signup/resend-code`
@@ -203,7 +220,7 @@ sequenceDiagram
   ```json
   {
     "email": "new_player@example.com",
-    "otp": "123456"
+    "otp": "<6-digit code>"
   }
   ```
 - **Success Response (`201 Created`)**:
@@ -220,13 +237,7 @@ Authenticated routes requiring `Bearer <token>`:
 
 ---
 
-### 3.4 Password Recovery & Change
+### 3.4 Change Password (Authenticated)
 
-#### Change Password (Authenticated)
-1. **Request Code**: `POST /change-password-request` with `{"oldPassword": "...", "newPassword": "..."}`. Generates a 2-minute verification OTP.
-2. **Verify Change**: `POST /change-password-verify` with `{"otp": "123456"}`. Updates password hash with new pepper.
-
-#### Forgot Password (Unauthenticated)
-1. **Request Reset**: `POST /auth/forgot-password` with `{"email": "player@example.com"}`. Rate-limited to 5 requests per 10 minutes.
-2. **Verify Token**: `POST /auth/forgot-password/verify` with `{"email": "...", "token": "..."}`.
-3. **Reset Password**: `POST /auth/forgot-password/reset` with `{"email": "...", "token": "...", "newPassword": "..."}`.
+1. **Request Code**: `POST /change-password-request` with `{"oldPassword": "...", "newPassword": "..."}`. Checks the old password and keeps a hash of the new one, with a random 6-digit code, for 2 minutes. Accounts linked to Google have no password to change and get a `400`. The code is written to the server log; the response contains it (`otp`) only outside production.
+2. **Verify Change**: `POST /change-password-verify` with `{"otp": "<6-digit code>"}`. Saves the new password hash and cancels the refresh token, so every device has to log in again when its access token expires. Each code works once. A wrong or expired code gets a `400`, and 5 wrong tries cancel it.

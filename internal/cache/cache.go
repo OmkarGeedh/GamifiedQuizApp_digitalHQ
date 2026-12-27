@@ -13,14 +13,15 @@ import (
 
 // Global TTL Constants for Multi-Tier Caching
 const (
-	SessionCacheTTL           = 5 * time.Minute
+	// SessionCacheTTL is how long a player has to finish a game, and how long the game is
+	// kept. MCQ has no timer, so 10 questions at up to 3 minutes each must fit.
+	SessionCacheTTL = 30 * time.Minute
+	// AnswerLockTTL must cover a whole game: the lock is all that stops a question from
+	// being counted twice.
+	AnswerLockTTL             = SessionCacheTTL
 	ProfileCacheTTL           = 15 * time.Minute
 	CatalogCacheTTL           = 1 * time.Hour
 	QuestionSamplingTTL       = 24 * time.Hour
-	AnswerLockTTL             = 5 * time.Minute
-	WeeklyLeaderboardKey      = "quiz:leaderboard:weekly"
-	WeeklyLeaderboardPrevKey  = "quiz:leaderboard:weekly:prev"
-	WeeklyLeaderboardTTL      = 7 * 24 * time.Hour
 	AvailableTopicsCatalogKey = "quiz:catalog:available_topics"
 	ContentCountsCatalogKey   = "quiz:catalog:content_counts"
 )
@@ -95,6 +96,19 @@ func SweepAnswerLocks(cutoff time.Time) {
 		}
 		return true
 	})
+}
+
+// ReleaseAnswerLock lets a question be answered again after its grading could not be
+// saved. It works after the request's deadline, which is often why saving failed.
+func ReleaseAnswerLock(ctx context.Context, sessionID, questionCode string) {
+	key := AnswerLockKey(sessionID, questionCode)
+	if config.RedisClient == nil {
+		memAnswerLocks.Delete(key)
+		return
+	}
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	_ = config.RedisClient.Del(rctx, key).Err()
 }
 
 // AcquireAnswerLock attempts to acquire an atomic lock to prevent duplicate answer submissions in < 0.1ms.

@@ -13,7 +13,9 @@ import (
 
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/config"
 	db "github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/database"
+	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/middleware"
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/pages"
+	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/repo"
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/routes"
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/services"
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/ws"
@@ -44,9 +46,20 @@ func main() {
 	log.Printf("WebSocket timings initialized for platform '%s' (PingInterval: %v, PongWait: %v, TCPKeepAlive: %v)\n",
 		ws.CurrentPlatform, ws.PingInterval, ws.PongWait, ws.TCPKeepAlive)
 
-	// 2. Initialize PostgreSQL connection with GORM
-	databaseURL := config.AppConfig.Database.ConnectionString()
-	pgDB, err := db.Connect(databaseURL)
+	// 2. Connect to Redis and PostgreSQL at the same time: Catalyst wants the port
+	// bound in under 10s, and one after the other could take longer than that.
+	redisReady := make(chan struct{})
+	go func() {
+		defer close(redisReady)
+		redisClient, err := db.ConnectRedis(config.AppConfig.Redis.Endpoint(), config.AppConfig.Redis.Password, config.AppConfig.Redis.DB)
+		if err != nil {
+			log.Printf("Warning: Redis connection failed: %v (falling back to memory-only where applicable)\n", err)
+			return
+		}
+		config.RedisClient = redisClient
+	}()
+
+	pgDB, err := db.Connect(config.AppConfig.Database.ConnectionString())
 	if err != nil {
 		log.Fatalf("Fatal: Database connection failed: %v\n", err)
 	}
@@ -54,18 +67,12 @@ func main() {
 	if sqlDB, err := pgDB.DB(); err == nil {
 		defer sqlDB.Close()
 	}
+	db.LogPoolPressure(context.Background(), pgDB, time.Minute)
 
-	// 3. Initialize Redis connection
-	redisAddr := config.AppConfig.Redis.Endpoint()
-	redisPassword := config.AppConfig.Redis.Password
-	redisDB := config.AppConfig.Redis.DB
-
-	redisClient, err := db.ConnectRedis(redisAddr, redisPassword, redisDB)
-	if err != nil {
-		log.Printf("Warning: Redis connection failed: %v (falling back to memory-only where applicable)\n", err)
-	} else {
-		config.RedisClient = redisClient
-		defer redisClient.Close()
+	// 3. Everything below may use Redis, so wait for the attempt to finish.
+	<-redisReady
+	if config.RedisClient != nil {
+		defer config.RedisClient.Close()
 	}
 
 	// 4. Setup Gin Engine
@@ -76,6 +83,7 @@ func main() {
 	}
 
 	r := gin.Default()
+	r.Use(middleware.RequestTimeout(10*time.Second, 25*time.Second))
 	r.HandleMethodNotAllowed = true
 
 	// Robust CORS Middleware
@@ -143,7 +151,7 @@ func main() {
 	routes.RegisterMonetizationRoutes(r)
 	pages.Register(r) // privacy policy and account deletion pages for the Play listing
 
-	// 5b. Start background session inactivity sweeper (TTL: 5 minutes, sweeps every 1 minute)
+	// 5b. Free old in-memory game sessions every minute (only used without Redis)
 	services.StartSessionTTLSweeper(context.Background(), 1*time.Minute)
 
 	// 5c. Google Play Billing: report config (never secrets) and start the hourly
@@ -208,5 +216,11 @@ func main() {
 		log.Printf("Server shutdown forced with error: %v\n", err)
 	} else {
 		log.Println("Server exited cleanly.")
+	}
+	// Answers still being stored need the pool, which closes when main returns.
+	drainCtx, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stop()
+	if left := repo.DrainAnswerWrites(drainCtx); left > 0 {
+		log.Printf("shutdown: %d answers were not stored\n", left)
 	}
 }

@@ -133,13 +133,7 @@ func (t *turn) record(_ context.Context, q *models.SessionQuestion, option strin
 		TimeTakenMs:    max(0, min(timeTakenMs, questionTimeLimitSec*1000+int(addTimeDuration.Milliseconds()))),
 		PointsAwarded:  points,
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := repo.RecordAnswer(ctx, rec); err != nil {
-			log.Printf("[sudden-death] async persist answer failed for %s: %v", rec.QuestionCode, err)
-		}
-	}()
+	repo.RecordAnswerAsync(rec)
 }
 
 func (t *turn) end(ctx context.Context, reason string) error {
@@ -235,10 +229,19 @@ func SubmitTurn(ctx context.Context, clientID int, sessionID string, data Submit
 		// pay emitted the error; nothing changed and the question is still live
 	case !cache.AcquireAnswerLock(ctx, t.s.ID, q.QuestionCode):
 		t.fail(ErrCodeStaleAnswer, "answer for this question is already being processed")
-	case strings.EqualFold(option, "timeout") || t.expired():
-		return t.finish(ctx, t.timeout(ctx))
 	default:
-		return t.finish(ctx, t.answer(ctx, q, option, data))
+		var err error
+		if strings.EqualFold(option, "timeout") || t.expired() {
+			err = t.timeout(ctx)
+		} else {
+			err = t.answer(ctx, q, option, data)
+		}
+		resp, err := t.finish(ctx, err)
+		if err != nil {
+			// Nothing was saved: a retry must be graded, not refused as a duplicate.
+			cache.ReleaseAnswerLock(ctx, t.s.ID, q.QuestionCode)
+		}
+		return resp, err
 	}
 	return t.finish(ctx, nil)
 }

@@ -60,7 +60,13 @@ Sudden Death HTTP turns live in `internal/ws/turns.go` and return ordered events
 ## Latency rules (production DB is remote: every query is a full network round trip)
 
 - Gameplay requests must not touch PostgreSQL synchronously. Sessions are created, read and updated in Redis (`repo.CreateSession/GetSessionByID/UpdateSession`); answer history is written in a background goroutine (`EvaluateAnswer`, Sudden Death `turn.record`).
-- The auth middleware caches the active-client check in-process for 1 minute (`cache.Local`, `clientAuthCacheTTL`).
+- The auth middleware caches the active-client check in Redis for 1 minute (`clientAuthCacheTTL`). A database error there is a 503, never a 401: a 401 signs the player out.
+- Every request has a deadline (`middleware.RequestTimeout`: 10 s, billing 25 s, sockets none). Always pass the request context to the repo.
+- Never write a whole `Profile` back (`Save`): it undoes concurrent coin/gem/XP changes. Use `repo.UpdateProfileColumns`.
+- Transactions go through `repo.inTx` (retries deadlocks), so the function may run twice: reset outer variables at its start. Lock players with `NO KEY UPDATE`, not `UPDATE`, which blocks inserts that reference them.
+- Background answer history goes through `repo.RecordAnswerAsync` (bounded, drained on shutdown).
+- Data shared by all players goes through `cache.Snapshot` (process, then Redis, one load at a time). Do not change the returned value.
+- Pool size is `DB_MAX_OPEN_CONNS` per instance (default 10). Server-side settings and monitoring: `docs/database_performance.md`.
 - MCQ: the client grades locally (the session carries `correct_option`) and sends all answers with `POST /quiz/sessions/complete` (`answers`); the server re-grades from the Redis session via `applyAnswer`. `/quiz/answers/evaluate` still works; answers sent both ways count once.
 - Completing a game is one SQL statement (`repo.finalizeSQL`: leaderboard row → ledger → activity day → balances/level via writable CTEs, idempotent on `session_id`) plus the profile read.
 - Locally (DB next to the server) evaluate ≈ 1–2 ms and complete ≈ 5 ms; on Catalyst the time is the DB round trip, so keep the DB and Redis in the same region as AppSail.
@@ -69,7 +75,7 @@ Sudden Death HTTP turns live in `internal/ws/turns.go` and return ordered events
 
 `docs/points_calculation.md` is the authority. `CalculatePoints(...)` keeps its 4-arg signature but ignores every argument and returns `MCQCorrectAnswerPoints`. No speed/combo multipliers (Sudden Death's every-3rd-correct +5 streak bonus is the only exception). Coins/XP are awarded only on completion; level-up rewards are a separate event excluded from `xp_awarded` / `coins_awarded`.
 
-Sessions have a 5-minute inactivity TTL (`services.SessionInactivityTTL`), refreshed on activity.
+A game must be finished within 30 minutes of its start (`services.SessionInactivityTTL`). Answering does not extend this, on purpose: the answer locks (`cache.AnswerLockTTL`) last just as long and are all that stops a question from being counted twice, so a game must never outlive them.
 
 ## Leaderboard bots
 
@@ -78,11 +84,11 @@ Sessions have a 5-minute inactivity TTL (`services.SessionInactivityTTL`), refre
 - **Calculated, never stored.** A bot's games on a day come from a random generator seeded with its name and the UTC date, so every instance agrees and there is no daily job (AppSail scales to zero). Bots have no `clients` or `leaderboard_game_results` rows: they can't log in, earn rewards or show up in analytics. Keep it that way.
 - Their games use the real scoring functions, so a scoring change moves the bots too. Weekly average: about 3,000 points for the top bot and 940 for the middle one (`TestLeaderboardBots_MediumDifficulty`).
 - "All Time" counts only a bot's last 30 days, so real players can overtake for good. A real player wins a tie. A bot with no points for the chosen filter is left out.
-- `repo.GetLeaderboard` ranks them in the same query as the players (`jsonb_to_recordset`); keep the in-memory version in step.
+- `repo.GetLeaderboard` ranks them in the same query as the players (`jsonb_to_recordset`); keep the in-memory version in step. The page is shared by all players for 30 s; a player who is not on it gets 1 + the number of players and bots with more points, so ties share a rank.
 - **Not labelled in the app** (product decision, 2026-12-26). The API's `user_id` is `bot-01`, `bot-02`…, so the app can label them later without a backend change.
 - To add a bot, append a line to `leaderboardBotRoster`. When a subject gains a game or a new subject is added, update `botSubjects`.
 - `LEADERBOARD_BOTS_ENABLED=false` switches them off (default `true`).
-- `weeklyRank` in `GET /profile` counts real players only; the app does not show it.
+- `weeklyScore` and `weeklyRank` in `GET /profile` cover the last 7 days (`repo.WeeklyStanding`) and count real players only; the app does not show them. `clients.weekly_score` is no longer used.
 
 ## Daily goals
 

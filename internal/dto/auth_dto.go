@@ -97,51 +97,11 @@ func (r *ChangePasswordVerifyRequest) Validate() error {
 	return nil
 }
 
+// ChangePasswordStash is a password change waiting for its code. It holds the hash
+// of the new password, never the password itself.
 type ChangePasswordStash struct {
-	OTP         string `json:"otp"`
-	NewPassword string `json:"newPassword"`
-}
-
-// -----------------------------------------------------------------------------
-// PASSWORD RECOVERY DTOs
-// -----------------------------------------------------------------------------
-
-type ForgotPasswordRequest struct {
-	Email string `json:"email" binding:"required"`
-}
-
-func (r *ForgotPasswordRequest) Validate() error {
-	r.Email = strings.TrimSpace(r.Email)
-	if r.Email == "" {
-		return errors.New("email is required")
-	}
-	return nil
-}
-
-type ForgotPasswordVerifyTokenRequest struct {
-	Token string `json:"token" binding:"required"`
-}
-
-func (r *ForgotPasswordVerifyTokenRequest) Validate() error {
-	r.Token = strings.TrimSpace(r.Token)
-	if r.Token == "" {
-		return errors.New("token is required")
-	}
-	return nil
-}
-
-type ResetPasswordVerifyRequest struct {
-	Token       string `json:"token" binding:"required"`
-	NewPassword string `json:"newPassword" binding:"required"`
-}
-
-func (r *ResetPasswordVerifyRequest) Validate() error {
-	r.Token = strings.TrimSpace(r.Token)
-	if r.Token == "" {
-		return errors.New("token is required")
-	}
-	if len(r.NewPassword) < 6 {
-		return errors.New("new password must be at least 6 characters long")
-	}
-	return nil
+	OTP          string    `json:"otp"`
+	PasswordHash string    `json:"passwordHash"`
+	Attempts     int       `json:"attempts"` // wrong codes so far
+	ExpiresAt    time.Time `json:"expiresAt"`
 }

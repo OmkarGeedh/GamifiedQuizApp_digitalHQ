@@ -232,3 +232,107 @@ func TestGoogleLoginService_LinksCaseInsensitiveEmailAndProtectsPasswordLogin(t 
 		t.Fatalf("unexpected password login response for OAuth-only account: status=%d err=%v", loginStatus, loginErr)
 	}
 }
+
+// googleAccount makes every Google sign-in in the test come from this Google account.
+func googleAccount(t *testing.T, sub, email string) {
+	t.Helper()
+	prev := googleIDTokenValidator
+	t.Cleanup(func() { googleIDTokenValidator = prev })
+	googleIDTokenValidator = func(_ context.Context, _, _ string) (*idtoken.Payload, error) {
+		return &idtoken.Payload{Subject: sub, Claims: map[string]any{"email": email, "email_verified": true, "name": "Owner"}}, nil
+	}
+}
+
+// The email of a password sign-up is never checked, so it may be somebody else's. Once the
+// owner signs in with Google it is their account, and the first password no longer opens it.
+func TestGoogleLoginService_TakesOverAPasswordAccountWithTheSameEmail(t *testing.T) {
+	setupGoogleAuthTest(t, "test-web-client-id")
+	ctx := context.Background()
+	login := &dto.LoginRequest{Email: "owner@example.com", Password: "strangers-pass"}
+
+	_, strangerRefresh, stranger, _, err := SignupDirectService(ctx,
+		&dto.SignupSendCodeRequest{DisplayName: "Stranger", Email: login.Email, Password: login.Password})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, status, err := LoginService(ctx, login); status != http.StatusOK {
+		t.Fatalf("password login before Google: %d %v, want 200", status, err)
+	}
+
+	googleAccount(t, "owner-sub", "Owner@Example.com")
+	_, ownerRefresh, owner, status, err := GoogleLoginService(ctx, &dto.GoogleLoginRequest{IDToken: "tok"})
+	if status != http.StatusOK || err != nil {
+		t.Fatalf("google sign-in: %d %v", status, err)
+	}
+	if owner.ID != stranger.ID {
+		t.Errorf("google opened account %d, want the existing account %d", owner.ID, stranger.ID)
+	}
+
+	if _, _, _, status, err := LoginService(ctx, login); status != http.StatusUnauthorized || err == nil || err.Error() != errUseGoogle.Error() {
+		t.Errorf("password login after Google: %d %v, want 401 %q", status, err, errUseGoogle)
+	}
+	if _, status, _ := RefreshTokenService(ctx, strangerRefresh); status != http.StatusUnauthorized {
+		t.Errorf("the stranger's refresh token: %d, want 401", status)
+	}
+	if _, status, err := RefreshTokenService(ctx, ownerRefresh); status != http.StatusOK {
+		t.Errorf("the owner's refresh token: %d %v, want 200", status, err)
+	}
+	if _, status, _ := ChangePasswordRequestService(ctx, owner.ID, &dto.ChangePasswordRequest{OldPassword: login.Password, NewPassword: "another-pass"}); status != http.StatusBadRequest {
+		t.Errorf("changing the unused password: %d, want 400", status)
+	}
+
+	// A password login that was checked just before the link and gets its tokens after it.
+	_, lateRefresh, err := GenerateTokensForClient(ctx, stranger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, status, _ := RefreshTokenService(ctx, lateRefresh); status != http.StatusUnauthorized {
+		t.Errorf("refresh token of a login that overlapped with the link: %d, want 401", status)
+	}
+}
+
+// Without a saved link the old password would keep working, so the sign-in must fail.
+func TestGoogleLoginService_FailsWhenTheLinkCannotBeSaved(t *testing.T) {
+	db := setupGoogleAuthTest(t, "test-web-client-id")
+	ctx := context.Background()
+	if _, _, _, _, err := SignupDirectService(ctx,
+		&dto.SignupSendCodeRequest{DisplayName: "Stranger", Email: "owner@example.com", Password: "strangers-pass"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`CREATE TRIGGER no_link BEFORE UPDATE OF google_sub ON clients BEGIN SELECT RAISE(ABORT, 'refused'); END`).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	googleAccount(t, "owner-sub", "owner@example.com")
+	access, _, _, status, err := GoogleLoginService(ctx, &dto.GoogleLoginRequest{IDToken: "tok"})
+	if status != http.StatusInternalServerError || err == nil || access != "" {
+		t.Errorf("sign-in without a saved link: %d %v, want 500 and no token", status, err)
+	}
+}
+
+func TestGoogleLoginService_EmailFollowsTheGoogleAccount(t *testing.T) {
+	db := setupGoogleAuthTest(t, "test-web-client-id")
+	ctx := context.Background()
+	signIn := func(email string) (id int, stored string) {
+		t.Helper()
+		googleAccount(t, "owner-sub", email)
+		_, _, client, _, err := GoogleLoginService(ctx, &dto.GoogleLoginRequest{IDToken: "tok"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		db.Raw(`SELECT email FROM clients WHERE id = ?`, client.ID).Scan(&stored)
+		return client.ID, stored
+	}
+
+	id, _ := signIn("first@example.com")
+	if again, email := signIn("second@example.com"); again != id || email != "second@example.com" {
+		t.Errorf("after the Google email changed: account %d with %s, want account %d with second@example.com", again, email, id)
+	}
+
+	// An email that belongs to another account stays there, however it was typed.
+	other := testutil.SeedClient(t, db, "other")
+	db.Exec(`UPDATE clients SET email = 'Taken@Example.com' WHERE id = ?`, other)
+	if again, email := signIn("taken@example.com"); again != id || email != "second@example.com" {
+		t.Errorf("with a taken email: account %d with %s, want account %d to keep second@example.com", again, email, id)
+	}
+}

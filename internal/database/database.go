@@ -1,8 +1,11 @@
 package db
 
 import (
+	"context"
 	"fmt"
 	"log"
+	"os"
+	"strconv"
 	"time"
 
 	"gorm.io/driver/postgres"
@@ -10,41 +13,86 @@ import (
 	"gorm.io/gorm/logger"
 )
 
+const connectBudget = 8 * time.Second // Catalyst wants the port bound in under 10s
+
 func Connect(databaseURL string) (*gorm.DB, error) {
-	var db *gorm.DB
-	var err error
+	ctx, cancel := context.WithTimeout(context.Background(), connectBudget)
+	defer cancel()
 
-	const maxRetries = 5
-	for attempt := 1; attempt <= maxRetries; attempt++ {
-		db, err = gorm.Open(postgres.New(postgres.Config{
-			DSN:                  databaseURL,
-			PreferSimpleProtocol: true, // Disables prepared statement protocol for PgBouncer / Catalyst pooled connections
-		}), &gorm.Config{
-			TranslateError:         true,  // Maps unique violations to gorm.ErrDuplicatedKey (display-name conflicts)
-			PrepareStmt:            false, // Prevents SQLSTATE 08P01 "prepared statement already in use"
-			SkipDefaultTransaction: true,  // Disables implicit BEGIN/COMMIT on single queries (saves 1 RTT per operation)
-			Logger:                 logger.Default.LogMode(logger.Warn),
-		})
-		if err == nil {
-			if sqlDB, dbErr := db.DB(); dbErr == nil {
-				if pingErr := sqlDB.Ping(); pingErr == nil {
-					sqlDB.SetMaxOpenConns(50)                  // Max pool connections
-					sqlDB.SetMaxIdleConns(25)                  // Warm idle pool to prevent connection churn
-					sqlDB.SetConnMaxLifetime(30 * time.Minute) // Connection recycling
-					sqlDB.SetConnMaxIdleTime(5 * time.Minute)  // Evict idle connections
-					log.Println("GORM database connection established successfully (PrepareStmt=true, SkipDefaultTx=true)")
-					return db, nil
-				} else {
-					err = pingErr
-				}
-			} else {
-				err = dbErr
-			}
-		}
-
-		log.Printf("Database connection attempt %d/%d failed: %v. Retrying in 2s...\n", attempt, maxRetries, err)
-		time.Sleep(2 * time.Second)
+	db, err := gorm.Open(postgres.New(postgres.Config{
+		DSN:                  databaseURL,
+		PreferSimpleProtocol: true, // safe behind a transaction-mode pooler
+	}), &gorm.Config{
+		TranslateError:         true,
+		SkipDefaultTransaction: true,
+		DisableAutomaticPing:   true, // pinged below, with a deadline
+		Logger: logger.New(log.New(os.Stdout, "", log.LstdFlags), logger.Config{
+			SlowThreshold:             100 * time.Millisecond,
+			LogLevel:                  logger.Warn,
+			ParameterizedQueries:      true, // never log values: they include emails and tokens
+			IgnoreRecordNotFoundError: true,
+		}),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to open database: %w", err)
 	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		return nil, err
+	}
+	maxOpen := envInt("DB_MAX_OPEN_CONNS", 10)
+	sqlDB.SetMaxOpenConns(maxOpen)
+	sqlDB.SetMaxIdleConns(envInt("DB_MAX_IDLE_CONNS", maxOpen)) // equal: no connect/close churn
+	sqlDB.SetConnMaxLifetime(30 * time.Minute)
+	sqlDB.SetConnMaxIdleTime(5 * time.Minute)
 
-	return nil, fmt.Errorf("failed to connect to database after %d attempts: %w", maxRetries, err)
+	for {
+		attempt, stop := context.WithTimeout(ctx, 3*time.Second)
+		err = sqlDB.PingContext(attempt)
+		stop()
+		if err == nil {
+			log.Printf("database connected (max open connections: %d)", maxOpen)
+			return db, nil
+		}
+		select {
+		case <-ctx.Done():
+			_ = sqlDB.Close()
+			return nil, fmt.Errorf("database not reachable within %s: %w", connectBudget, err)
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+}
+
+// LogPoolPressure logs, once per interval, when requests had to wait for a
+// connection: the pool is too small or queries are stuck.
+func LogPoolPressure(ctx context.Context, db *gorm.DB, interval time.Duration) {
+	sqlDB, err := db.DB()
+	if err != nil {
+		return
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		last := sqlDB.Stats()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+			now := sqlDB.Stats()
+			if waits := now.WaitCount - last.WaitCount; waits > 0 {
+				log.Printf("database pool: %d requests waited %s in total for a connection (in use %d of %d)",
+					waits, (now.WaitDuration - last.WaitDuration).Round(time.Millisecond), now.InUse, now.MaxOpenConnections)
+			}
+			last = now
+		}
+	}()
+}
+
+func envInt(key string, def int) int {
+	if n, err := strconv.Atoi(os.Getenv(key)); err == nil && n > 0 {
+		return n
+	}
+	return def
 }

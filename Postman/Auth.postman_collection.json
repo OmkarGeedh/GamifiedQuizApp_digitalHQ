@@ -2,7 +2,7 @@
 	"info": {
 		"_postman_id": "a1b2c3d4-auth-4001-9000-000000000001",
 		"name": "Gamified Quiz App - Auth API",
-		"description": "Postman Collection for Client Authentication, Registration, 2FA/OTP login, Session Management, and Password Recovery in Gamified Quiz App.",
+		"description": "Postman Collection for Client Authentication, Registration, Session Management, and Password Change in Gamified Quiz App.",
 		"schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
 	},
 	"item": [
@@ -11,6 +11,20 @@
 			"item": [
 				{
 					"name": "Step 1: Send Verification Code",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"exec": [
+									"var data = pm.response.json().data;",
+									"if (data && data.otp) { // not in production",
+									"    pm.environment.set(\"otp\", data.otp);",
+									"}"
+								],
+								"type": "text/javascript"
+							}
+						}
+					],
 					"request": {
 						"method": "POST",
 						"header": [
@@ -44,6 +58,20 @@
 				},
 				{
 					"name": "Step 2: Resend Verification Code",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"exec": [
+									"var data = pm.response.json().data;",
+									"if (data && data.otp) { // not in production",
+									"    pm.environment.set(\"otp\", data.otp);",
+									"}"
+								],
+								"type": "text/javascript"
+							}
+						}
+					],
 					"request": {
 						"method": "POST",
 						"header": [
@@ -91,7 +119,7 @@
 						],
 						"body": {
 							"mode": "raw",
-							"raw": "{\n  \"email\": \"test@gmail.com\",\n  \"code\": \"123456\"\n}"
+							"raw": "{\n  \"email\": \"test@gmail.com\",\n  \"code\": \"{{otp}}\"\n}"
 						},
 						"url": {
 							"raw": "{{baseUrl}}/auth/signup/verify",
@@ -322,6 +350,20 @@
 			"item": [
 				{
 					"name": "Change Password - Request OTP",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"exec": [
+									"var data = pm.response.json().data;",
+									"if (data && data.otp) { // not in production",
+									"    pm.environment.set(\"otp\", data.otp);",
+									"}"
+								],
+								"type": "text/javascript"
+							}
+						}
+					],
 					"request": {
 						"auth": {
 							"type": "bearer",
@@ -357,7 +399,7 @@
 								"change-password-request"
 							]
 						},
-						"description": "Validates old credentials and stashes new password & verification OTP in Redis."
+						"description": "Checks the old password and keeps a hash of the new one, with a verification OTP, for 2 minutes. The response contains the OTP only outside production."
 					},
 					"response": []
 				},
@@ -398,119 +440,7 @@
 								"change-password-verify"
 							]
 						},
-						"description": "Verifies OTP from Redis stash, hashes new password with bcrypt, and updates database record."
-					},
-					"response": []
-				},
-				{
-					"name": "Forgot Password - Request Reset Token",
-					"event": [
-						{
-							"listen": "test",
-							"script": {
-								"exec": [
-									"var jsonData = pm.response.json();",
-									"if (jsonData.success && jsonData.data && jsonData.data.token) {",
-									"    pm.environment.set(\"resetToken\", jsonData.data.token);",
-									"}"
-								],
-								"type": "text/javascript"
-							}
-						}
-					],
-					"request": {
-						"method": "POST",
-						"header": [
-							{
-								"key": "Content-Type",
-								"value": "application/json"
-							},
-							{
-								"key": "Accept",
-								"value": "application/json"
-							}
-						],
-						"body": {
-							"mode": "raw",
-							"raw": "{\n  \"email\": \"player@example.com\"\n}"
-						},
-						"url": {
-							"raw": "{{baseUrl}}/auth/forgot-password",
-							"host": [
-								"{{baseUrl}}"
-							],
-							"path": [
-								"auth",
-								"forgot-password"
-							]
-						},
-						"description": "Generates a secure 64-char password reset token stored in Redis with 15-minute expiration."
-					},
-					"response": []
-				},
-				{
-					"name": "Forgot Password - Validate Token",
-					"request": {
-						"method": "POST",
-						"header": [
-							{
-								"key": "Content-Type",
-								"value": "application/json"
-							},
-							{
-								"key": "Accept",
-								"value": "application/json"
-							}
-						],
-						"body": {
-							"mode": "raw",
-							"raw": "{\n  \"token\": \"{{resetToken}}\"\n}"
-						},
-						"url": {
-							"raw": "{{baseUrl}}/auth/forgot-password/verify",
-							"host": [
-								"{{baseUrl}}"
-							],
-							"path": [
-								"auth",
-								"forgot-password",
-								"verify"
-							]
-						},
-						"description": "Checks whether the provided password reset token is active in Redis."
-					},
-					"response": []
-				},
-				{
-					"name": "Forgot Password - Reset Password",
-					"request": {
-						"method": "POST",
-						"header": [
-							{
-								"key": "Content-Type",
-								"value": "application/json"
-							},
-							{
-								"key": "Accept",
-								"value": "application/json"
-							}
-						],
-						"body": {
-							"mode": "raw",
-							"raw": "{\n  \"token\": \"{{resetToken}}\",\n  \"newPassword\": \"completelyNewPassword789\"\n}"
-						},
-						"url": {
-							"raw": "{{baseUrl}}/auth/forgot-password/reset",
-							"host": [
-								"{{baseUrl}}"
-							],
-							"path": [
-								"auth",
-								"forgot-password",
-								"reset"
-							]
-						},
-						"description": "Consumes the reset token, updates the client password in PostgreSQL, and removes the Redis token."
+						"description": "Checks the OTP, saves the new password and cancels the refresh token. Each OTP works once, and 5 wrong tries cancel it."
 					},
 					"response": []
 				}

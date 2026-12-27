@@ -49,6 +49,20 @@ func GetClientByID(ctx context.Context, id int) (*models.Client, error) {
 	return &client, nil
 }
 
+// GetClientContact is GetClientByID without the password hash and refresh token,
+// for callers that only need the player's name and contact details.
+func GetClientContact(ctx context.Context, id int) (*models.Client, error) {
+	var client models.Client
+	err := GetDB().WithContext(ctx).
+		Select("id", "username", "email", "phone", "status").
+		Where("id = ? AND status != ?", id, "deleted").
+		Take(&client).Error
+	if err != nil {
+		return nil, err
+	}
+	return &client, nil
+}
+
 func CreateClient(ctx context.Context, client *models.Client) error {
 	db := GetDB().WithContext(ctx)
 	if client != nil && client.Password == "" {
@@ -63,6 +77,13 @@ func UpdateClientRefreshToken(ctx context.Context, id int, refreshToken *string)
 		Model(&models.Client{}).
 		Where("id = ?", id).
 		Update("refresh_token", refreshToken).Error
+}
+
+func UpdateClientEmail(ctx context.Context, id int, email string) error {
+	return GetDB().WithContext(ctx).
+		Model(&models.Client{}).
+		Where("id = ?", id).
+		Update("email", email).Error
 }
 
 func UpdateClientPassword(ctx context.Context, id int, hashedPassword string) error {

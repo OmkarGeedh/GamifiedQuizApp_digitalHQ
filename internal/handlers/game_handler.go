@@ -334,43 +334,6 @@ func AbandonSessionHandler(c *gin.Context) {
 	response.Success(c, status, "Session abandoned", nil)
 }
 
-// GetGameHistoryHandler returns a player's game session history.
-// GET /api/v1/quiz/history
-func GetGameHistoryHandler(c *gin.Context) {
-	clientID, ok := middleware.GetAuthenticatedClientID(c)
-	if !ok {
-		response.Error(c, http.StatusUnauthorized, "Unauthorized")
-		return
-	}
-
-	limitStr := c.DefaultQuery("limit", "10")
-	offsetStr := c.DefaultQuery("offset", "0")
-	limit, _ := strconv.Atoi(limitStr)
-	offset, _ := strconv.Atoi(offsetStr)
-	if limit <= 0 {
-		limit = 10
-	}
-	if limit > 50 {
-		limit = 50
-	}
-	if offset < 0 {
-		offset = 0
-	}
-
-	sessions, total, err := repo.GetClientGameHistory(c.Request.Context(), clientID, limit, offset)
-	if err != nil {
-		response.Error(c, http.StatusInternalServerError, "Failed to fetch game history")
-		return
-	}
-
-	response.Success(c, http.StatusOK, "Game history fetched successfully", gin.H{
-		"sessions": sessions,
-		"total":    total,
-		"limit":    limit,
-		"offset":   offset,
-	})
-}
-
 // --- WebSocket Handler ---
 
 // isWebSocketRequest checks if an HTTP request is attempting a WebSocket upgrade.
@@ -567,7 +530,7 @@ func WebSocketGameHandler(c *gin.Context) {
 			return
 		}
 		if services.CheckAndAbandonIfExpired(c.Request.Context(), session) {
-			response.Error(c, http.StatusConflict, "quiz session expired due to 5 minutes of inactivity and has been abandoned")
+			response.Error(c, http.StatusConflict, services.ErrSessionExpired.Error())
 			return
 		}
 

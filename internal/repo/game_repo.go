@@ -68,8 +68,13 @@ func GetQuestionsByTopicAndMode(ctx context.Context, topicID string, chapterNo i
 		mode = models.GameModeMCQ
 	}
 	key := cacheScope(topicID, chapterNo)
-	if cachedCodes, ok := cache.GetCachedQuestionCodes(ctx, key, mode); ok && len(cachedCodes) >= limit {
-		return GetQuestionsByCodes(ctx, sampleRandomCodes(cachedCodes, limit))
+	if cachedCodes, ok := cache.GetCachedQuestionCodes(ctx, key, mode); ok && len(cachedCodes) > 0 {
+		picked := sampleRandomCodes(cachedCodes, limit)
+		questions, err := questionsByCodes(ctx, picked, mode)
+		if err != nil || len(questions) == len(picked) {
+			return questions, err
+		}
+		// Some cached codes no longer exist (content was re-seeded): reload the pool.
 	}
 
 	db := GetDB()
@@ -85,12 +90,16 @@ func GetQuestionsByTopicAndMode(ctx context.Context, topicID string, chapterNo i
 		return nil, nil
 	}
 	_ = cache.SetCachedQuestionCodes(ctx, key, mode, codes)
-	return GetQuestionsByCodes(ctx, sampleRandomCodes(codes, limit))
+	return questionsByCodes(ctx, sampleRandomCodes(codes, limit), mode)
 }
 
 // GetQuestionsByCodes loads MCQ and Sudden Death questions by code, preserving the
 // requested order. Codes are unique across both tables (mode tag inside the code).
 func GetQuestionsByCodes(ctx context.Context, codes []string) ([]models.Question, error) {
+	return questionsByCodes(ctx, codes, models.GameModeMCQ, models.GameModeSuddenDeath)
+}
+
+func questionsByCodes(ctx context.Context, codes []string, modes ...string) ([]models.Question, error) {
 	if len(codes) == 0 {
 		return nil, nil
 	}
@@ -99,7 +108,7 @@ func GetQuestionsByCodes(ctx context.Context, codes []string) ([]models.Question
 		return nil, nil
 	}
 	byCode := make(map[string]models.Question, len(codes))
-	for _, mode := range []string{models.GameModeMCQ, models.GameModeSuddenDeath} {
+	for _, mode := range modes {
 		var rows []models.Question
 		if err := db.WithContext(ctx).Table(questionTable(mode)).
 			Where("question_code IN ?", codes).Find(&rows).Error; err != nil {
@@ -263,10 +272,10 @@ func UpdateSession(ctx context.Context, session *models.GameSession) error {
 
 // AbandonInactiveSessions frees the memory of old sessions and answer locks when the
 // server runs without Redis (Redis expires them by itself). No database work.
-// Sessions are kept for several TTLs: an MCQ game is saved only at its start and end,
-// so a slow but honest game must still find its session when it finishes.
+// ttl must not be shorter than a player has to finish a game: an MCQ game is saved only
+// at its start and end, so a slow game must still find its session when it finishes.
 func AbandonInactiveSessions(ctx context.Context, ttl time.Duration) (int64, error) {
-	cutoff := time.Now().Add(-6 * ttl)
+	cutoff := time.Now().Add(-ttl)
 	cache.SweepAnswerLocks(cutoff)
 	return sweepMemorySessions(cutoff), nil
 }
@@ -296,88 +305,6 @@ func HasAnsweredQuestion(ctx context.Context, sessionID, questionCode string) (b
 	return count > 0, err
 }
 
-// GetSessionHistory returns all answer records for a session ordered by time.
-func GetSessionHistory(ctx context.Context, sessionID string) ([]models.UserQuestionHistory, error) {
-	db := GetDB()
-	if db == nil {
-		return nil, nil
-	}
-	var records []models.UserQuestionHistory
-	err := db.WithContext(ctx).
-		Where("session_id = ?", sessionID).
-		Order("answered_at ASC").
-		Find(&records).Error
-	return records, err
-}
-
-// GetClientGameHistory returns completed game session summaries aggregated from user_question_history.
-func GetClientGameHistory(ctx context.Context, clientID, limit, offset int) ([]models.GameSession, int64, error) {
-	db := GetDB()
-	if db == nil {
-		return nil, 0, nil
-	}
-
-	var sessionIDs []string
-	err := db.WithContext(ctx).
-		Model(&models.UserQuestionHistory{}).
-		Where("client_id = ?", clientID).
-		Distinct("session_id").
-		Pluck("session_id", &sessionIDs).Error
-	if err != nil {
-		return nil, 0, err
-	}
-	total := int64(len(sessionIDs))
-	if total == 0 {
-		return nil, 0, nil
-	}
-
-	// Slice pagination
-	start := offset
-	if start > len(sessionIDs) {
-		start = len(sessionIDs)
-	}
-	end := start + limit
-	if end > len(sessionIDs) {
-		end = len(sessionIDs)
-	}
-	pagedIDs := sessionIDs[start:end]
-
-	var allHist []models.UserQuestionHistory
-	_ = db.WithContext(ctx).Where("session_id IN ?", pagedIDs).Order("answered_at ASC").Find(&allHist).Error
-
-	histBySession := make(map[string][]models.UserQuestionHistory, len(pagedIDs))
-	for _, h := range allHist {
-		histBySession[h.SessionID] = append(histBySession[h.SessionID], h)
-	}
-
-	sessions := make([]models.GameSession, 0, len(pagedIDs))
-	for _, sID := range pagedIDs {
-		hist := histBySession[sID]
-		if len(hist) > 0 {
-			score := 0
-			correct := 0
-			mode := hist[0].GameMode
-			for _, h := range hist {
-				score += h.PointsAwarded
-				if h.IsCorrect {
-					correct++
-				}
-			}
-			sessions = append(sessions, models.GameSession{
-				ID:             sID,
-				ClientID:       clientID,
-				GameMode:       mode,
-				TotalQuestions: len(hist),
-				CorrectCount:   correct,
-				Score:          score,
-				Status:         models.SessionStatusFinished,
-				StartedAt:      hist[0].AnsweredAt,
-			})
-		}
-	}
-	return sessions, total, nil
-}
-
 // --- Finalization (Atomic Transaction) ---
 
 // finalizeSQL commits a finished game in one statement (one round trip, atomic):
@@ -402,7 +329,7 @@ WITH result AS (
 )
 UPDATE clients c
 SET coins = coins + @coins, gems = gems + @gems, experience = experience + @xp,
-    weekly_score = weekly_score + @score, level = GREATEST(level, @level), updated_at = now()
+    level = GREATEST(level, @level), updated_at = now()
 FROM result r
 WHERE c.id = r.client_id`
 
@@ -443,11 +370,6 @@ func FinalizeSession(ctx context.Context, session *models.GameSession, coins, xp
 		})
 	}
 
-	// Redis real-time leaderboard update
-	if session.Score > 0 {
-		_ = cache.UpdateWeeklyLeaderboard(ctx, session.ClientID, session.Score)
-	}
-
 	// Invalidate profile cache and clear client active exclusion lock
 	_ = cache.InvalidateCachedProfile(ctx, session.ClientID)
 	_ = ClearClientActiveSession(ctx, session.ClientID)
@@ -470,40 +392,71 @@ func RecordBatchAnswers(ctx context.Context, history []*models.UserQuestionHisto
 
 // --- Sort It Out ---
 
-// GetDistinctPairTypes returns the sort set codes available in a subject/chapter.
-func GetDistinctPairTypes(ctx context.Context, topicID string, chapterNo int) ([]string, error) {
+// sortItem is one entry of a subject/chapter's Sort It Out pool.
+type sortItem struct {
+	Code string `gorm:"column:question_code" json:"c"`
+	Set  string `gorm:"column:set_code" json:"s"`
+}
+
+const sortPoolTTL = 10 * time.Minute
+
+func sortPoolKey(topicID string, chapterNo int) string {
+	return "quiz:catalog:sort_pool:" + cacheScope(topicID, chapterNo)
+}
+
+// sortPool returns the codes and sets of a subject/chapter, shared by all players.
+func sortPool(ctx context.Context, topicID string, chapterNo int) ([]sortItem, error) {
 	db := GetDB()
 	if db == nil {
 		return nil, nil
 	}
-	var pairTypes []string
-	err := scope(db.WithContext(ctx).Model(&models.SortItOutQuestion{}), topicID, chapterNo).
-		Distinct("set_code").Pluck("set_code", &pairTypes).Error
-	return pairTypes, err
+	return cache.Snapshot(ctx, sortPoolKey(topicID, chapterNo), sortPoolTTL,
+		func(ctx context.Context) ([]sortItem, error) {
+			var items []sortItem
+			err := scope(db.WithContext(ctx).Model(&models.SortItOutQuestion{}), topicID, chapterNo).
+				Select("question_code", "set_code").Find(&items).Error
+			return items, err
+		})
+}
+
+// GetDistinctPairTypes returns the sort set codes available in a subject/chapter.
+func GetDistinctPairTypes(ctx context.Context, topicID string, chapterNo int) ([]string, error) {
+	items, err := sortPool(ctx, topicID, chapterNo)
+	if err != nil {
+		return nil, err
+	}
+	var sets []string
+	seen := map[string]bool{}
+	for _, it := range items {
+		if !seen[it.Set] {
+			seen[it.Set] = true
+			sets = append(sets, it.Set)
+		}
+	}
+	return sets, nil
 }
 
 // GetSortItOutQuestions samples up to limit items from a subject/chapter, optionally one set.
 func GetSortItOutQuestions(ctx context.Context, topicID string, chapterNo int, pairType string, limit int) ([]models.SortItOutQuestion, error) {
-	db := GetDB()
-	if db == nil {
-		return nil, nil
+	for attempt := 1; ; attempt++ {
+		items, err := sortPool(ctx, topicID, chapterNo)
+		if err != nil {
+			return nil, err
+		}
+		var codes []string
+		for _, it := range items {
+			if pairType == "" || it.Set == pairType {
+				codes = append(codes, it.Code)
+			}
+		}
+		picked := sampleRandomCodes(codes, limit)
+		questions, err := GetSortItOutQuestionsByCodes(ctx, picked)
+		if err != nil || len(questions) == len(picked) || attempt == 2 {
+			return questions, err
+		}
+		// Some pooled codes no longer exist (content was re-seeded): reload the pool once.
+		cache.DropSnapshot(ctx, sortPoolKey(topicID, chapterNo))
 	}
-	query := scope(db.WithContext(ctx).Model(&models.SortItOutQuestion{}), topicID, chapterNo)
-	if pairType != "" {
-		query = query.Where("set_code = ?", pairType)
-	}
-	var codes []string
-	if err := query.Pluck("question_code", &codes).Error; err != nil {
-		return nil, err
-	}
-	if len(codes) == 0 {
-		return nil, nil
-	}
-	var questions []models.SortItOutQuestion
-	err := db.WithContext(ctx).
-		Where("question_code IN ?", sampleRandomCodes(codes, limit)).
-		Find(&questions).Error
-	return questions, err
 }
 
 // GetSortItOutQuestionsByCodes loads sort items by code, preserving the requested order.

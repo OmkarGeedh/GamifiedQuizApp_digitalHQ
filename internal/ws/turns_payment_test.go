@@ -160,3 +160,20 @@ func TestTurns_SkipWithToken(t *testing.T) {
 		t.Errorf("+5s with no token: %v", eventTypes(res))
 	}
 }
+
+// A wrong answer ends the run. If the rewards cannot be saved, sending the answer
+// again must be graded again, not refused as a duplicate.
+func TestTurns_AnswerCanBeRetriedWhenSavingFails(t *testing.T) {
+	testutil.FundedPlayer(t, 511, 0) // finalizing needs PostgreSQL, so it fails on SQLite
+	cacheTurnSession(t, 511, "turn-retry")
+	ctx := context.Background()
+	now := time.Now()
+	if _, err := ws.CurrentTurn(ctx, 511, "turn-retry", now); err != nil {
+		t.Fatal(err)
+	}
+	for try := 1; try <= 2; try++ {
+		if res, err := ws.SubmitTurn(ctx, 511, "turn-retry", ws.SubmitAnswerData{Question: "q1", Option: "b"}, now); err == nil {
+			t.Fatalf("try %d: got %v %q, want the save error", try, eventTypes(res), errorCode(res))
+		}
+	}
+}

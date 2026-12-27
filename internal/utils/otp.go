@@ -1,33 +1,20 @@
 package utils
 
 import (
+	"crypto/rand"
 	"fmt"
-	/*
-		"crypto/rand"
-		"math/big"
-	*/)
+	"math/big"
+)
 
-// GenerateOtp generates a numeric OTP of the specified length (hardcoded to 123456 for testing)
+// GenerateOtp returns a random code with the given number of digits.
 func GenerateOtp(length int) (string, error) {
 	if length <= 0 {
 		return "", fmt.Errorf("length must be greater than 0")
 	}
-
-	// Hardcoded OTP for testing as requested
-	return "123456", nil
-
-	/*
-		max := big.NewInt(1)
-		for i := 0; i < length; i++ {
-			max.Mul(max, big.NewInt(10))
-		}
-
-		n, err := rand.Int(rand.Reader, max)
-		if err != nil {
-			return "", fmt.Errorf("failed to generate random OTP: %w", err)
-		}
-
-		format := fmt.Sprintf("%%0%dd", length)
-		return fmt.Sprintf(format, n), nil
-	*/
+	limit := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(length)), nil)
+	n, err := rand.Int(rand.Reader, limit)
+	if err != nil {
+		return "", fmt.Errorf("failed to generate random OTP: %w", err)
+	}
+	return fmt.Sprintf("%0*d", length, n), nil
 }

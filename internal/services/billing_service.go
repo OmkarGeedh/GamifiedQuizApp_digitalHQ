@@ -26,6 +26,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/cache"
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/config"
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/dto"
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/models"
@@ -745,7 +746,8 @@ func revokePurchase(ctx context.Context, token, source string) error {
 // StartBillingSweeper periodically (1) retries consuming granted packs and
 // acknowledging subscriptions that Google has not confirmed, and (2) reads
 // Google's voided-purchases list as a backup for lost refund notifications.
-// Every step is idempotent, so running it on several instances is safe.
+// Every step is idempotent, so running it on several instances is safe; the lock
+// only saves the repeated Google calls.
 func StartBillingSweeper(ctx context.Context, interval time.Duration) {
 	if interval <= 0 {
 		interval = time.Hour
@@ -757,29 +759,57 @@ func StartBillingSweeper(ctx context.Context, interval time.Duration) {
 			return
 		case <-time.After(2 * time.Minute):
 		}
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
 		for {
-			RunBillingSweep(ctx)
 			select {
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
+			case <-time.After(sweepIfDue(ctx, interval)):
 			}
 		}
 	}()
 }
 
-// RunBillingSweep runs one reconciliation pass. Does nothing while billing is disabled.
-func RunBillingSweep(ctx context.Context) {
+const (
+	billingSweepLock = "quiz:lock:billing_sweep"
+	// billingSweepLease bounds one pass. The lock is held only this long until the
+	// pass succeeds, so an instance that is killed blocks the others briefly.
+	billingSweepLease = 10 * time.Minute
+)
+
+// sweepIfDue runs a billing sweep unless another instance completed one recently,
+// and returns how long to wait before the next try.
+func sweepIfDue(ctx context.Context, interval time.Duration) time.Duration {
+	if _, err := getBilling(); err != nil {
+		return interval // not configured here: leave the lock to instances that are
+	}
+	retry := min(interval, billingSweepLease)
+	if !cache.TryLock(ctx, billingSweepLock, billingSweepLease) {
+		return retry
+	}
+	sctx, cancel := context.WithTimeout(ctx, billingSweepLease-30*time.Second)
+	defer cancel()
+	if !RunBillingSweep(sctx) {
+		_ = cache.Delete(context.WithoutCancel(ctx), billingSweepLock)
+		return retry
+	}
+	cache.HoldLock(ctx, billingSweepLock, interval*9/10) // free again before the next pass is due
+	return interval
+}
+
+// RunBillingSweep runs one reconciliation pass and reports whether it got through
+// all its lists. A single purchase that Google refuses does not count as a failure;
+// the next pass tries it again. Does nothing while billing is disabled.
+func RunBillingSweep(ctx context.Context) bool {
 	rt, err := getBilling()
 	if err != nil {
-		return
+		return false
 	}
+	ok := true
 	cutoff := time.Now().UTC().Add(-2 * time.Minute) // leave in-flight verifies alone
 
 	if pending, err := repo.ListUnconsumedPurchases(ctx, cutoff, 50); err != nil {
 		log.Printf("[BillingSweeper] list unconsumed: %v", err)
+		ok = false
 	} else {
 		for _, p := range pending {
 			th := tokenHash(p.PurchaseToken)
@@ -799,6 +829,7 @@ func RunBillingSweep(ctx context.Context) {
 
 	if subs, err := repo.ListUnacknowledgedSubscriptions(ctx, cutoff, 50); err != nil {
 		log.Printf("[BillingSweeper] list unacknowledged: %v", err)
+		ok = false
 	} else {
 		for _, s := range subs {
 			th := tokenHash(s.PurchaseToken)
@@ -817,10 +848,12 @@ func RunBillingSweep(ctx context.Context) {
 	voided, err := rt.play.ListVoided(ctx, time.Now().UTC().Add(-72*time.Hour))
 	if err != nil {
 		log.Printf("[BillingSweeper] list voided purchases: %v", err)
+		ok = false
 	}
 	for _, v := range voided {
 		if err := revokePurchase(ctx, v.PurchaseToken, "voided-list"); err != nil {
 			log.Printf("[BillingSweeper] revoke token=%.8s: %v", tokenHash(v.PurchaseToken), err)
 		}
 	}
+	return ok && ctx.Err() == nil
 }

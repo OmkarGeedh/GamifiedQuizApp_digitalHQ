@@ -14,6 +14,7 @@ import (
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/dto"
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/models"
 	"github.com/OmkarGeedh/GamifiedQuizApp_digitalHQ/internal/repo"
+	"golang.org/x/sync/errgroup"
 )
 
 // PowerUpRule is one server-charged power-up.
@@ -88,13 +89,25 @@ func PayForPowerUp(ctx context.Context, clientID int, sessionID, questionCode, p
 
 // GetPowerUpsStatus returns prices, the player's tokens and coins.
 func GetPowerUpsStatus(ctx context.Context, clientID int) (*dto.PowerUpsStatusDTO, int, error) {
-	tokens, err := repo.GetPowerUpTokens(ctx, clientID)
-	if err != nil {
-		return nil, http.StatusInternalServerError, fmt.Errorf("failed to load power-ups: %w", err)
-	}
-	coins, _, err := repo.GetWalletBalance(ctx, clientID)
-	if err != nil && !errors.Is(err, repo.ErrProfileNotFound) {
-		return nil, http.StatusInternalServerError, fmt.Errorf("failed to load balance: %w", err)
+	var (
+		tokens map[string]int
+		coins  int
+	)
+	g, gCtx := errgroup.WithContext(ctx)
+	g.Go(func() (err error) {
+		if tokens, err = repo.GetPowerUpTokens(gCtx, clientID); err != nil {
+			return fmt.Errorf("failed to load power-ups: %w", err)
+		}
+		return nil
+	})
+	g.Go(func() (err error) {
+		if coins, _, err = repo.GetWalletBalance(gCtx, clientID); err != nil && !errors.Is(err, repo.ErrProfileNotFound) {
+			return fmt.Errorf("failed to load balance: %w", err)
+		}
+		return nil
+	})
+	if err := g.Wait(); err != nil {
+		return nil, http.StatusInternalServerError, err
 	}
 	out := &dto.PowerUpsStatusDTO{MaxTokens: MaxPowerUpTokens, Coins: coins}
 	for _, id := range powerUpOrder {
